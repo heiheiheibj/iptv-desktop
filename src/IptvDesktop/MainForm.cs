@@ -284,7 +284,7 @@ public partial class MainForm : Form, IMessageFilter
 
         if (answer == DialogResult.Yes)
         {
-            _ = StartCheckAsync();
+            _ = StartCheckAsync(allChannels: true);
         }
         else
         {
@@ -595,7 +595,7 @@ public partial class MainForm : Form, IMessageFilter
         SetStatus("网络已恢复，可点击「更新片源」同步最新频道。");
     }
 
-    private async Task StartCheckAsync()
+    private async Task StartCheckAsync(bool allChannels = false)
     {
         if (_catalog is null || !_btnCheck.Enabled)
             return;
@@ -605,7 +605,10 @@ public partial class MainForm : Form, IMessageFilter
             return;
         }
 
-        var targets = _view.Count > 0 ? _view.ToList() : _catalog.Channels.ToList();
+        // 首次引导要求全量扫描：不受当前国家/分类筛选影响；工具栏按钮仍按当前视图检测。
+        var targets = allChannels || _view.Count == 0
+            ? _catalog.Channels.ToList()
+            : _view.ToList();
         if (targets.Count == 0)
         {
             SetStatus("当前没有可检测的频道");
