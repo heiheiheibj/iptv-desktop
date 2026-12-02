@@ -13,6 +13,7 @@ public static class LogoStore
 {
     private const string FailedFile = "logos-failed.json";
     private const int MaxLogoBytes = 2 * 1024 * 1024;
+    private const int MaxLogoDimension = 2048;
     private static readonly TimeSpan FailedRetryTtl = TimeSpan.FromDays(7);
     private static readonly string DirectoryPath = ResolveDirectory();
     private static readonly HttpClient Client = new(new SocketsHttpHandler
@@ -82,6 +83,12 @@ public static class LogoStore
             }
             using var stream = new MemoryStream(bytes);
             using var image = Image.FromStream(stream);
+            if (image.Width > MaxLogoDimension || image.Height > MaxLogoDimension)
+            {
+                // 超大图对网格绘制没有收益，反而拖慢解码/缩放，直接清除。
+                TryDelete(path);
+                return null;
+            }
             return new Bitmap(image);
         }
         catch
@@ -106,6 +113,12 @@ public static class LogoStore
             return;
         try
         {
+            // 落盘前先解码验证，拒收损坏或超大图，避免坏文件长期驻留缓存。
+            using var verifyStream = new MemoryStream(bytes);
+            using var verifyImage = Image.FromStream(verifyStream);
+            if (verifyImage.Width > MaxLogoDimension || verifyImage.Height > MaxLogoDimension)
+                return;
+
             var path = PathFor(url);
             var tmp = path + ".tmp";
             File.WriteAllBytes(tmp, bytes);

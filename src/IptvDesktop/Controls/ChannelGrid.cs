@@ -14,6 +14,10 @@ public sealed class ChannelGrid : DataGridView
     private readonly LinkedList<string> _logoLru = new();
     private readonly ConcurrentDictionary<string, Lazy<Task<Image?>>> _pending = new(StringComparer.OrdinalIgnoreCase);
     private readonly System.Windows.Forms.Timer _logoInvalidateTimer = new() { Interval = 60 };
+    // 淘汰的台标图延迟释放：绘制线程可能仍持有该图引用，立即 Dispose 会让 DrawImage 抛异常、中断整块重绘。
+    private readonly object _evictedLock = new();
+    private readonly List<Image> _evictedLogos = new();
+    private readonly System.Windows.Forms.Timer _evictedDisposeTimer = new() { Interval = 2500 };
     private readonly List<Channel> _rows = new();
     private readonly ContextMenuStrip _menu = new();
 
@@ -123,6 +127,8 @@ public sealed class ChannelGrid : DataGridView
                 InvalidateColumn(col.Index);
             }
         };
+
+        _evictedDisposeTimer.Tick += (_, _) => DisposeEvictedLogos();
 
         BuildEmptyState();
     }
@@ -243,7 +249,53 @@ public sealed class ChannelGrid : DataGridView
         base.OnCellValueNeeded(e);
     }
 
+    private int _paintErrorCount;
+
     protected override void OnCellPainting(DataGridViewCellPaintingEventArgs e)
+    {
+        try
+        {
+            PaintCellCore(e);
+        }
+        catch (Exception ex)
+        {
+            // 绘制兜底：任何单元格绘制异常都不能中断整块重绘（否则会出现大块黑屏），
+            // 退化为纯表面色，并把异常落日志便于定位。
+            e.Handled = true;
+            LogPaintError(e, ex);
+            try
+            {
+                if (e.Graphics is not null)
+                {
+                    using var bg = new SolidBrush(Theme.Surface);
+                    e.Graphics.FillRectangle(bg, e.CellBounds);
+                }
+            }
+            catch
+            {
+                // 兜底本身失败时只能忽略，避免异常风暴。
+            }
+        }
+    }
+
+    private void LogPaintError(DataGridViewCellPaintingEventArgs e, Exception ex)
+    {
+        _paintErrorCount++;
+        if (_paintErrorCount > 200)
+            return;
+        try
+        {
+            var colName = e.ColumnIndex >= 0 && e.ColumnIndex < Columns.Count ? Columns[e.ColumnIndex].Name : e.ColumnIndex.ToString();
+            var line = $"[{DateTimeOffset.Now:HH:mm:ss.fff}] row={e.RowIndex} col={colName} count={_paintErrorCount} {ex.GetType().Name}: {ex.Message}{Environment.NewLine}{ex.StackTrace}{Environment.NewLine}";
+            File.AppendAllText(CacheStore.PathFor("ui-paint-errors.log"), line);
+        }
+        catch
+        {
+            // 日志失败不影响界面。
+        }
+    }
+
+    private void PaintCellCore(DataGridViewCellPaintingEventArgs e)
     {
         // Header painting: crisp flat surface + bottom border + sort chevron
         if (e.RowIndex == -1 && e.ColumnIndex >= 0 && e.Graphics is not null)
@@ -480,17 +532,46 @@ public sealed class ChannelGrid : DataGridView
         {
             if (_logos.ContainsKey(url))
             {
-                image?.Dispose();
+                DeferDisposeLogo(image);
                 return;
             }
             if (_logoLru.Count >= MaxCachedLogos && _logoLru.First is { } oldest)
             {
                 _logoLru.RemoveFirst();
                 if (_logos.Remove(oldest.Value, out var evicted))
-                    evicted?.Dispose();
+                    DeferDisposeLogo(evicted);
             }
             _logos[url] = image;
             _logoLru.AddLast(url);
+        }
+    }
+
+    /// <summary>延迟释放被淘汰/重复的台标图，避免与进行中的绘制产生 use-after-dispose。</summary>
+    private void DeferDisposeLogo(Image? image)
+    {
+        if (image is null)
+            return;
+        lock (_evictedLogos)
+            _evictedLogos.Add(image);
+        // 重置计时：连续换图时只在最后一张之后统一释放。
+        _evictedDisposeTimer.Stop();
+        _evictedDisposeTimer.Start();
+    }
+
+    private void DisposeEvictedLogos()
+    {
+        _evictedDisposeTimer.Stop();
+        List<Image> toDispose;
+        lock (_evictedLogos)
+        {
+            if (_evictedLogos.Count == 0)
+                return;
+            toDispose = new List<Image>(_evictedLogos);
+            _evictedLogos.Clear();
+        }
+        foreach (var img in toDispose)
+        {
+            try { img.Dispose(); } catch { }
         }
     }
 
@@ -607,6 +688,13 @@ public sealed class ChannelGrid : DataGridView
         if (disposing)
         {
             _logoInvalidateTimer.Dispose();
+            _evictedDisposeTimer.Dispose();
+            lock (_evictedLogos)
+            {
+                foreach (var img in _evictedLogos)
+                    img?.Dispose();
+                _evictedLogos.Clear();
+            }
             lock (_logos)
             {
                 foreach (var img in _logos.Values)
