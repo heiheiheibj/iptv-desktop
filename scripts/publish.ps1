@@ -42,4 +42,21 @@ if (Test-Path $themesSrc) {
     Copy-Item (Join-Path $themesSrc '*') $themesOut -Force
 }
 
+# 内置台标种子：把本机已缓存的归一化台标打进发布包（logos-seed），
+# 运行时 LogoStore 会先查种子目录，命中即不再联网下载。
+$logoSeedSrc = Join-Path $env:LOCALAPPDATA 'IptvDesktop\v1\logos'
+if (Test-Path $logoSeedSrc) {
+    Write-Host 'Bundling logo seed cache...'
+    $logoSeedOut = Join-Path $out 'logos-seed'
+    if (-not (Test-Path $logoSeedOut)) { New-Item -ItemType Directory -Path $logoSeedOut | Out-Null }
+    Get-ChildItem $logoSeedSrc -Filter '*.img' | ForEach-Object {
+        Copy-Item $_.FullName (Join-Path $logoSeedOut $_.Name) -Force
+    }
+    $seedFiles = Get-ChildItem $logoSeedOut -Filter '*.img'
+    $seedSizeMB = [math]::Round((($seedFiles | Measure-Object Length -Sum).Sum) / 1MB, 1)
+    Write-Host ("Logo seed bundled: {0} files, {1} MB" -f $seedFiles.Count, $seedSizeMB)
+} else {
+    Write-Warning "Logo cache not found at $logoSeedSrc; publish without logo seed."
+}
+
 Write-Host "Publish done: $out"

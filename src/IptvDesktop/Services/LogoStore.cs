@@ -16,11 +16,11 @@ public static class LogoStore
     private const int MaxLogoDimension = 2048;
     /// <summary>磁盘缓存统一归一化的边长：界面只需 48px 缩略图，64px 留 HiDPI 余量。</summary>
     private const int CacheThumbnailSize = 64;
-    /// <summary>存量迁移时跳过的小文件阈值（64px PNG 一般 ≤ 20KB）。</summary>
-    private const int SmallFileThreshold = 32 * 1024;
-    private const string NormalizedMarkerFile = "logos-normalized.marker";
+    private const string NormalizedMarkerFile = "logos-normalized-v2.marker";
     private static readonly TimeSpan FailedRetryTtl = TimeSpan.FromDays(7);
     private static readonly string DirectoryPath = ResolveDirectory();
+    /// <summary>发布包内置的台标种子目录（发布脚本从已有缓存拷贝），命中则不再下载。</summary>
+    private static readonly string SeedDirectory = Path.Combine(AppContext.BaseDirectory, "logos-seed");
     private static readonly HttpClient Client = new(new SocketsHttpHandler
     {
         PooledConnectionLifetime = TimeSpan.FromMinutes(5),
@@ -64,23 +64,36 @@ public static class LogoStore
         public Dictionary<string, string> FailedAtUtc { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     }
 
-    public static string PathFor(string url)
+    private static string HashName(string url)
     {
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(url));
-        return Path.Combine(DirectoryPath, Convert.ToHexString(hash)[..24] + ".img");
+        return Convert.ToHexString(hash)[..24] + ".img";
     }
 
-    /// <summary>仅判断台标文件是否已缓存（不做图片解码，可在 UI 线程安全调用）。</summary>
-    public static bool Exists(string url) => File.Exists(PathFor(url));
+    public static string PathFor(string url) => Path.Combine(DirectoryPath, HashName(url));
+
+    private static string SeedPathFor(string url) => Path.Combine(SeedDirectory, HashName(url));
+
+    /// <summary>仅判断台标是否已可用（用户缓存或发布包种子，均不做解码），可在 UI 线程安全调用。</summary>
+    public static bool Exists(string url)
+        => File.Exists(PathFor(url)) || File.Exists(SeedPathFor(url));
 
     public static Image? Load(string url)
     {
         var path = PathFor(url);
-        if (!File.Exists(path))
-            return null;
+        var bytes = TryReadCached(path);
+        if (bytes is null)
+        {
+            // 用户缓存未命中时回退到发布包种子目录，命中后拷回用户缓存，后续走正常路径。
+            var seedPath = SeedPathFor(url);
+            bytes = TryReadCached(seedPath);
+            if (bytes is null)
+                return null;
+            TryCopySeedToCache(seedPath, path);
+        }
+
         try
         {
-            var bytes = File.ReadAllBytes(path);
             if (!IsSupportedRasterHeader(bytes))
             {
                 TryDelete(path);
@@ -96,7 +109,7 @@ public static class LogoStore
             }
             if (image.Width > CacheThumbnailSize || image.Height > CacheThumbnailSize)
             {
-                // 老版本缓存的大图懒清理：顺手重写成归一化小图，缓存体积随使用逐渐瘦身。
+                // 旧版残留的大图懒清理：顺手重写成归一化小图。
                 RewriteShrunk(path, image);
             }
             return new Bitmap(image);
@@ -105,6 +118,31 @@ public static class LogoStore
         {
             TryDelete(path);
             return null;
+        }
+    }
+
+    private static byte[]? TryReadCached(string path)
+    {
+        try
+        {
+            return File.Exists(path) ? File.ReadAllBytes(path) : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void TryCopySeedToCache(string seedPath, string cachePath)
+    {
+        try
+        {
+            if (!File.Exists(cachePath))
+                File.Copy(seedPath, cachePath, overwrite: false);
+        }
+        catch
+        {
+            // 拷贝失败只影响下次加载路径，功能不受影响。
         }
     }
 
@@ -202,8 +240,6 @@ public static class LogoStore
             {
                 try
                 {
-                    if (new FileInfo(path).Length <= SmallFileThreshold)
-                        return;
                     var bytes = File.ReadAllBytes(path);
                     if (!IsSupportedRasterHeader(bytes))
                     {
