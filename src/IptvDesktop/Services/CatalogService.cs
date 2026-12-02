@@ -42,7 +42,10 @@ public sealed class CatalogService
             cached.FromCache = true;
             foreach (var channel in cached.Channels)
             {
-                if (string.IsNullOrEmpty(channel.SearchBlob))
+                var renamed = string.Equals(channel.Country, "中国", StringComparison.Ordinal);
+                if (renamed)
+                    channel.Country = "中国大陆地区";
+                if (renamed || string.IsNullOrEmpty(channel.SearchBlob))
                     channel.SearchBlob = BuildSearchBlob(channel);
             }
         }

@@ -10,7 +10,7 @@ public sealed class FilterCriteria
     public HashSet<string> Categories { get; } = new(StringComparer.OrdinalIgnoreCase);
     public HashSet<string> Languages { get; } = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>检测状态过滤：全部 / 未检测 / 在线 / 离线（含超时、404 等）。</summary>
-    public string StatusFilter { get; set; } = "在线";
+    public string StatusFilter { get; set; } = "全部";
     /// <summary>延迟下限（毫秒，含）；null 表示不限。</summary>
     public long? LatencyMin { get; set; }
     /// <summary>延迟上限（毫秒，含）；null 表示不限。</summary>
@@ -21,6 +21,8 @@ public sealed class FilterCriteria
 
 public sealed class FilterPanel : UserControl
 {
+    private const string DefaultCountry = "中国大陆地区";
+
     private readonly TextBox _search = new();
     private readonly Button _clearSearch = new();
     private readonly CheckedListBox _countries = new();
@@ -35,7 +37,8 @@ public sealed class FilterPanel : UserControl
     private readonly CheckBox _sortByLatency = new();
     private readonly System.Windows.Forms.Timer _debounce = new();
 
-    private string _selectedStatus = "在线";
+    private string _selectedStatus = "全部";
+    private bool _defaultCountryApplied;
     private bool _suppressEvents;
     private bool _searchFocused;
 
@@ -101,7 +104,7 @@ public sealed class FilterPanel : UserControl
             Padding = new Padding(0, 4, 0, 0)
         };
         _onlyOnline.Text = "只看在线";
-        _onlyOnline.Checked = true;
+        _onlyOnline.Checked = false;
         _onlyOnline.AutoSize = true;
         _onlyOnline.Font = Theme.Font(9);
         _onlyOnline.ForeColor = Theme.TextSecondary;
@@ -180,6 +183,15 @@ public sealed class FilterPanel : UserControl
         try
         {
             Fill(_countries, countries);
+            if (!_defaultCountryApplied)
+            {
+                var index = FindItemIndex(_countries, DefaultCountry);
+                if (index >= 0)
+                {
+                    _countries.SetItemChecked(index, true);
+                    _defaultCountryApplied = true;
+                }
+            }
             Fill(_categories, categories.Select(Models.CategoryTranslator.Translate));
             Fill(_languages, languages);
             UpdateSectionHeaders();
@@ -510,6 +522,16 @@ public sealed class FilterPanel : UserControl
         list.Items.Clear();
         list.Items.AddRange(items);
         list.EndUpdate();
+    }
+
+    private static int FindItemIndex(CheckedListBox list, string text)
+    {
+        for (var i = 0; i < list.Items.Count; i++)
+        {
+            if (string.Equals(list.Items[i].ToString(), text, StringComparison.OrdinalIgnoreCase))
+                return i;
+        }
+        return -1;
     }
 
     private static void AddChecked(CheckedListBox list, HashSet<string> target)

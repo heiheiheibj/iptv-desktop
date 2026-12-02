@@ -52,6 +52,8 @@ public sealed class PlayerPanel : UserControl
             BackColor = Theme.Player
         };
         View.DoubleClick += (_, _) => FullscreenRequested?.Invoke(this, EventArgs.Empty);
+        // VLC 原生子窗口在待机时会越界绘制出黑块，待机期间直接隐藏，播放时再显示。
+        View.Visible = false;
         _stage.Controls.Add(View);
 
         _idleStage.Dock = DockStyle.Fill;
@@ -124,7 +126,7 @@ public sealed class PlayerPanel : UserControl
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));  // 1: Stop
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));  // 2: Mute
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 146)); // 3: Volume slider
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 44));  // 4: Volume %
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 56));  // 4: Volume %
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 78));  // 5: Fullscreen
 
         _nowPlaying.Dock = DockStyle.Fill;
@@ -239,6 +241,7 @@ public sealed class PlayerPanel : UserControl
             _nowPlaying.Text = "未选择频道";
             _nowPlaying.ForeColor = Theme.PlayerMuted;
             _btnStop.Visible = false;
+            View.Visible = false;
             _idleStage.Visible = true;
             _idleStage.BringToFront();
             if (_isFullscreen && !_osdTimer.Enabled)
@@ -250,6 +253,7 @@ public sealed class PlayerPanel : UserControl
             _nowPlaying.Text = $"正在播放：{channel.Name}  ·  {channel.CountryDisplay}";
             _nowPlaying.ForeColor = Theme.PlayerText;
             _btnStop.Visible = true;
+            View.Visible = true;
             _idleStage.Visible = false;
         }
         _nowPlaying.Invalidate();

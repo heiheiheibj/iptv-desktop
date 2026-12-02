@@ -27,6 +27,26 @@ public class FilterPanelTests
     }
 
     [Fact]
+    public void SetOptions_SelectsMainlandChinaByDefault()
+    {
+        var panel = new FilterPanel();
+        panel.SetOptions(
+            new[] { "中国大陆地区", "中国香港", "美国" },
+            Array.Empty<string>(),
+            Array.Empty<string>());
+
+        var field = typeof(FilterPanel).GetField("_countries", BindingFlags.NonPublic | BindingFlags.Instance);
+        var list = Assert.IsType<CheckedListBox>(field!.GetValue(panel));
+        var mainland = list.Items.IndexOf("中国大陆地区");
+
+        Assert.True(mainland >= 0);
+        Assert.True(list.GetItemChecked(mainland));
+        Assert.False(list.GetItemChecked(list.Items.IndexOf("中国香港")));
+        Assert.Equal("全部", panel.GetCriteria().StatusFilter);
+        Assert.False(panel.GetCriteria().OnlyOnline);
+    }
+
+    [Fact]
     public void SetStatusFilter_UpdatesCriteriaAndOnlyOnline()
     {
         var panel = new FilterPanel();

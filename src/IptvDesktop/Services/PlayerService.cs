@@ -135,10 +135,8 @@ public sealed class PlayerService : IDisposable
 
             _healthTimer = new System.Threading.Timer(OnHealthTimerTick, null, 1000, 1000);
 
-            if (_view.InvokeRequired)
-                _view.Invoke(() => _view.MediaPlayer = _player);
-            else
-                _view.MediaPlayer = _player;
+            // 初始化阶段不把 MediaPlayer 挂到 VideoView：LibVLC 会立即创建原生视频窗口，
+            // 该窗口在待机时可能越界盖住频道列表。改为首次播放时再挂载。
             return true;
         }
         catch (Exception ex)
@@ -167,6 +165,8 @@ public sealed class PlayerService : IDisposable
         {
             if (_disposed || generation != Volatile.Read(ref _playGeneration))
                 return;
+
+            EnsureViewAttached();
 
             _isSwitching = true;
             _player.Stop();
@@ -208,12 +208,45 @@ public sealed class PlayerService : IDisposable
         }
     }
 
+    private void EnsureViewAttached()
+    {
+        if (_view.IsDisposed)
+            return;
+        if (_view.InvokeRequired)
+            _view.Invoke(EnsureViewAttachedOnUiThread);
+        else
+            EnsureViewAttachedOnUiThread();
+    }
+
+    private void EnsureViewAttachedOnUiThread()
+    {
+        if (!_view.IsDisposed && !ReferenceEquals(_view.MediaPlayer, _player))
+            _view.MediaPlayer = _player;
+    }
+
+    private void DetachView()
+    {
+        if (_view.IsDisposed)
+            return;
+        if (_view.InvokeRequired)
+            _view.BeginInvoke(DetachViewOnUiThread);
+        else
+            DetachViewOnUiThread();
+    }
+
+    private void DetachViewOnUiThread()
+    {
+        if (!_view.IsDisposed)
+            _view.MediaPlayer = null;
+    }
+
     public void Stop()
     {
         if (_player is null || _disposed)
             return;
         Interlocked.Increment(ref _playGeneration);
         UpdateTracker(t => t.Stop());
+        DetachView();
         _ = Task.Run(() =>
         {
             try { _player?.Stop(); } catch { }

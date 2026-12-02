@@ -34,7 +34,7 @@ public static class CountryLanguageMapper
         ["ad"] = "安道尔", ["ae"] = "阿联酋", ["af"] = "阿富汗", ["al"] = "阿尔巴尼亚", ["am"] = "亚美尼亚",
         ["ar"] = "阿根廷", ["at"] = "奥地利", ["au"] = "澳大利亚", ["az"] = "阿塞拜疆", ["ba"] = "波黑",
         ["bd"] = "孟加拉国", ["be"] = "比利时", ["bg"] = "保加利亚", ["bh"] = "巴林", ["br"] = "巴西",
-        ["by"] = "白俄罗斯", ["ca"] = "加拿大", ["ch"] = "瑞士", ["cl"] = "智利", ["cn"] = "中国",
+        ["by"] = "白俄罗斯", ["ca"] = "加拿大", ["ch"] = "瑞士", ["cl"] = "智利", ["cn"] = "中国大陆地区",
         ["co"] = "哥伦比亚", ["cr"] = "哥斯达黎加", ["cu"] = "古巴", ["cy"] = "塞浦路斯", ["cz"] = "捷克",
         ["de"] = "德国", ["dk"] = "丹麦", ["do"] = "多米尼加", ["dz"] = "阿尔及利亚", ["ec"] = "厄瓜多尔",
         ["ee"] = "爱沙尼亚", ["eg"] = "埃及", ["es"] = "西班牙", ["fi"] = "芬兰", ["fr"] = "法国",
@@ -133,6 +133,7 @@ public static class CountryLanguageMapper
         var lowered = value.Trim().ToLowerInvariant();
         return lowered switch
         {
+            "cn" or "china" or "中国" => "中国大陆地区",
             "united states" or "usa" or "u.s.a." => "美国",
             "united kingdom" or "uk" => "英国",
             "south korea" or "korea" => "韩国",

@@ -45,6 +45,26 @@ public class CatalogServiceOfflineTests
     }
 
     [Fact]
+    public void LoadCached_MigratesOldChinaCountryName()
+    {
+        var cached = new Catalog
+        {
+            Channels = new List<Channel>
+            {
+                new() { Id = "cn", Name = "CCTV-1", Country = "中国", Url = "https://example.test/live.m3u8" }
+            }
+        };
+        using var http = new HttpClient();
+        var service = new CatalogService(http, () => false, () => cached);
+
+        var result = service.LoadCached();
+
+        Assert.NotNull(result);
+        Assert.Equal("中国大陆地区", result!.Channels[0].Country);
+        Assert.Contains("中国大陆地区", result.Channels[0].SearchBlob, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task LoadAsync_OnlineFailureWithoutCache_ReturnsEmptyCatalogInsteadOfThrowing()
     {
         var handler = new ThrowingHandler();

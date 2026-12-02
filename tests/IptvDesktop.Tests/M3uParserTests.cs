@@ -62,7 +62,7 @@ public class M3uParserTests
         var channel = M3uParser.Parse(Fixture).Channels.Single(c => c.Id == "CCTV1.cn@HD");
 
         Assert.Equal("中文", channel.Language);
-        Assert.Equal("中国", channel.Country);
+        Assert.Equal("中国大陆地区", channel.Country);
         Assert.Equal("cn", channel.CountryCode);
     }
 
