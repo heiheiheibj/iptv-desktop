@@ -190,6 +190,13 @@ public sealed class FilterPanel : UserControl
         }
     }
 
+    /// <summary>聚焦搜索框（Ctrl+F）。</summary>
+    public void FocusSearch()
+    {
+        _search.Focus();
+        _search.SelectAll();
+    }
+
     public void SetStatusFilter(string status, bool notify = true)
     {
         _suppressEvents = true;

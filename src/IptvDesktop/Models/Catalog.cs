@@ -9,4 +9,6 @@ public sealed class Catalog
     public int AddedSincePrevious { get; set; }
     public int RemovedSincePrevious { get; set; }
     public DateTimeOffset LoadedAt { get; set; } = DateTimeOffset.UtcNow;
+    /// <summary>降级原因：离线缓存、离线无缓存、拉取超时等；为空表示正常加载。</summary>
+    public string? DegradedReason { get; set; }
 }

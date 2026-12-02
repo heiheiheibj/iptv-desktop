@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -13,7 +14,7 @@ public static class LogoStore
     private const string FailedFile = "logos-failed.json";
     private const int MaxLogoBytes = 2 * 1024 * 1024;
     private static readonly TimeSpan FailedRetryTtl = TimeSpan.FromDays(7);
-    private static readonly string DirectoryPath = Path.Combine(CacheStore.CacheDirectory, "logos");
+    private static readonly string DirectoryPath = ResolveDirectory();
     private static readonly HttpClient Client = new(new SocketsHttpHandler
     {
         PooledConnectionLifetime = TimeSpan.FromMinutes(5),
@@ -23,7 +24,34 @@ public static class LogoStore
     })
     { Timeout = TimeSpan.FromSeconds(5) };
 
-    static LogoStore() => Directory.CreateDirectory(DirectoryPath);
+    private static string ResolveDirectory()
+    {
+        var primary = Path.Combine(CacheStore.CacheDirectory, "logos");
+        if (TryPrepare(primary))
+            return primary;
+
+        var fallback = Path.Combine(Path.GetTempPath(), "IptvDesktop", "v1", "logos");
+        if (TryPrepare(fallback))
+            return fallback;
+
+        return primary;
+    }
+
+    private static bool TryPrepare(string path)
+    {
+        try
+        {
+            Directory.CreateDirectory(path);
+            var probe = Path.Combine(path, ".write-test");
+            File.WriteAllText(probe, string.Empty);
+            File.Delete(probe);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     internal sealed class FailedLogoCache
     {
@@ -96,6 +124,9 @@ public static class LogoStore
 
     public static async Task<Image?> DownloadThumbnailAsync(string url, int maxSize = 64, CancellationToken cancellationToken = default)
     {
+        if (!NetworkStatus.IsOnline)
+            return null;
+
         try
         {
             var bytes = await DownloadBytesLimitedAsync(url, cancellationToken).ConfigureAwait(false);
@@ -118,6 +149,9 @@ public static class LogoStore
         IProgress<(int Done, int Total)>? progress = null,
         CancellationToken cancellationToken = default)
     {
+        if (!NetworkStatus.IsOnline)
+            return 0;
+
         var failed = await Task.Run(
             () => CacheStore.ReadJson<FailedLogoCache>(FailedFile)?.FailedAtUtc
                 ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
@@ -139,6 +173,7 @@ public static class LogoStore
 
         var done = 0;
         var saved = 0;
+        var attempted = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
         progress?.Report((0, urls.Length));
 
         var reportClock = Stopwatch.StartNew();
@@ -154,14 +189,21 @@ public static class LogoStore
                 },
                 async (url, ct) =>
                 {
+                    attempted[url] = 0;
                     try
                     {
+                        ct.ThrowIfCancellationRequested();
                         var bytes = await DownloadBytesLimitedAsync(url, ct).ConfigureAwait(false);
                         if (bytes is not null && IsSupportedRasterHeader(bytes))
                         {
                             Save(url, bytes);
                             Interlocked.Increment(ref saved);
+                            attempted[url] = 1;
                         }
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
                     }
                     catch
                     {
@@ -182,17 +224,21 @@ public static class LogoStore
         }
         finally
         {
-            await Task.Run(() =>
+            if (!cancellationToken.IsCancellationRequested)
             {
-                foreach (var url in urls)
+                await Task.Run(() =>
                 {
-                    if (Exists(url))
-                        failed.Remove(url);
-                    else
-                        failed[url] = DateTimeOffset.UtcNow.ToString("O");
-                }
-                CacheStore.WriteJson(FailedFile, new FailedLogoCache { FailedAtUtc = failed });
-            }).ConfigureAwait(false);
+                    var stamp = DateTimeOffset.UtcNow.ToString("O");
+                    foreach (var url in urls)
+                    {
+                        if (Exists(url))
+                            failed.Remove(url);
+                        else if (attempted.TryGetValue(url, out var ok) && ok == 0)
+                            failed[url] = stamp;
+                    }
+                    CacheStore.WriteJson(FailedFile, new FailedLogoCache { FailedAtUtc = failed });
+                }).ConfigureAwait(false);
+            }
         }
 
         return saved;

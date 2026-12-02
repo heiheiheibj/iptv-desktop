@@ -18,12 +18,40 @@ public static class CacheStore
         Converters = { new JsonStringEnumConverter() }
     };
 
-    public static string CacheDirectory { get; } = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "IptvDesktop",
-        "v1");
+    public static string CacheDirectory { get; } = ResolveCacheDirectory();
 
-    static CacheStore() => Directory.CreateDirectory(CacheDirectory);
+    private static string ResolveCacheDirectory()
+    {
+        var primary = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "IptvDesktop",
+            "v1");
+        if (TryPrepare(primary))
+            return primary;
+
+        var fallback = Path.Combine(Path.GetTempPath(), "IptvDesktop", "v1");
+        if (TryPrepare(fallback))
+            return fallback;
+
+        // 仍失败时保留原路径，后续读写 catch 会安全吞掉异常。
+        return primary;
+    }
+
+    private static bool TryPrepare(string path)
+    {
+        try
+        {
+            Directory.CreateDirectory(path);
+            var probe = Path.Combine(path, ".write-test");
+            File.WriteAllText(probe, string.Empty);
+            File.Delete(probe);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     public static string PathFor(string fileName) => Path.Combine(CacheDirectory, fileName);
 

@@ -69,6 +69,42 @@ public class ChannelCheckerTests
         Assert.Equal(CheckStatus.InvalidUrl, results["bad"].Status);
     }
 
+    [Fact]
+    public async Task CheckAsync_OfflineKeepsRemoteCacheAndMarksInvalidUrl()
+    {
+        using var http = new HttpClient();
+        var checker = new ChannelChecker(http, () => false);
+        var live = new ConcurrentDictionary<string, CheckResult>(StringComparer.OrdinalIgnoreCase);
+        live["remote"] = new CheckResult { Status = CheckStatus.Online, HttpCode = 200 };
+        var channels = new[]
+        {
+            new Channel { Id = "remote", Url = "https://example.test/live.m3u8" },
+            new Channel { Id = "bad", Url = "ftp://example.test/live" }
+        };
+
+        var results = await checker.CheckAsync(channels, 2, 1000, live);
+
+        Assert.Equal(CheckStatus.Online, results["remote"].Status);
+        Assert.Equal(CheckStatus.InvalidUrl, results["bad"].Status);
+    }
+
+    [Fact]
+    public async Task CheckAsync_OfflineStillChecksLoopbackTargets()
+    {
+        using var server = new MiniServer();
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        var checker = new ChannelChecker(http, () => false);
+        var channel = new Channel
+        {
+            Id = "local_offline",
+            Url = $"http://127.0.0.1:{server.Port}/live.m3u8"
+        };
+
+        var results = await checker.CheckAsync(new[] { channel }, 2, 3000);
+
+        Assert.Equal(CheckStatus.Online, results["local_offline"].Status);
+    }
+
     private sealed class MiniServer : IDisposable
     {
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);

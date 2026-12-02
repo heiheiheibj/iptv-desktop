@@ -5,5 +5,9 @@ public sealed class AppSettings
 {
     public int Volume { get; set; } = 100;
     public bool Muted { get; set; }
+    /// <summary>内置主题 id：light / dark / black。</summary>
+    public string ThemeId { get; set; } = "light";
+    /// <summary>自定义主题文件名（相对 themes\ 或绝对路径）；非空时优先于 ThemeId。</summary>
+    public string? ThemeFile { get; set; }
     public DateTimeOffset UpdatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
 }

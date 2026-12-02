@@ -35,4 +35,11 @@ if (-not (Test-Path (Join-Path $vlc 'libvlc.dll'))) {
     Copy-Item $pluginSrc $pluginDst -Recurse -Force
 }
 
+$themesSrc = Join-Path $root 'themes'
+if (Test-Path $themesSrc) {
+    $themesOut = Join-Path $out 'themes'
+    if (-not (Test-Path $themesOut)) { New-Item -ItemType Directory -Path $themesOut | Out-Null }
+    Copy-Item (Join-Path $themesSrc '*') $themesOut -Force
+}
+
 Write-Host "Publish done: $out"

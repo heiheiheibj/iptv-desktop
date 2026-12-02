@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Net;
 using IptvDesktop.Models;
 
 namespace IptvDesktop.Services;
@@ -16,8 +17,13 @@ public sealed class ChannelChecker
 {
     private const string CheckFile = "checks.json";
     private readonly HttpClient _httpClient;
+    private readonly Func<bool> _isOnline;
 
-    public ChannelChecker(HttpClient httpClient) => _httpClient = httpClient;
+    public ChannelChecker(HttpClient httpClient, Func<bool>? isOnline = null)
+    {
+        _httpClient = httpClient;
+        _isOnline = isOnline ?? (() => NetworkStatus.IsOnline);
+    }
 
     public CheckResultCache LoadCached() => CacheStore.ReadJson<CheckResultCache>(CheckFile) ?? new CheckResultCache();
 
@@ -44,7 +50,18 @@ public sealed class ChannelChecker
                 results[pair.Key] = pair.Value;
         }
 
+        var offline = !_isOnline();
+        var targets = offline
+            ? channels.Where(c => !IsRemoteHttpTarget(c.Url)).ToArray()
+            : channels;
         var total = channels.Count;
+
+        if (targets.Count == 0)
+        {
+            progress?.Report(new CheckProgress(total, total, results.Values.Count(r => r.IsOnline)));
+            return new Dictionary<string, CheckResult>(results, StringComparer.OrdinalIgnoreCase);
+        }
+
         var done = 0;
         var online = 0;
         var limit = Math.Clamp(concurrency, 1, 64);
@@ -68,7 +85,7 @@ public sealed class ChannelChecker
 
         try
         {
-            await Parallel.ForEachAsync(channels,
+            await Parallel.ForEachAsync(targets,
                 new ParallelOptions
                 {
                     MaxDegreeOfParallelism = limit,
@@ -119,6 +136,19 @@ public sealed class ChannelChecker
             .ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase);
         SaveResults(kept);
         return kept;
+    }
+
+    private static bool IsRemoteHttpTarget(string? url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            return false;
+        if (uri.Scheme is not ("http" or "https"))
+            return false;
+        if (uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (IPAddress.TryParse(uri.Host, out var ip) && IPAddress.IsLoopback(ip))
+            return false;
+        return true;
     }
 
     private async Task<CheckResult> CheckOneAsync(Channel channel, int timeoutMs, CancellationToken outerToken)

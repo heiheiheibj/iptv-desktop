@@ -1,4 +1,5 @@
 using System.Drawing.Drawing2D;
+using System.Reflection;
 using IptvDesktop.Controls;
 using IptvDesktop.UI;
 
@@ -11,6 +12,9 @@ public partial class MainForm
     private ActionButton _btnCheck = null!;
     private ActionButton _btnStop = null!;
     private ActionButton _btnSummary = null!;
+    private ActionButton _btnTheme = null!;
+    private ActionButton _btnFavorites = null!;
+    private ActionButton _btnExport = null!;
     private Label _channelCountBadge = null!;
     private Label _statusLabel = null!;
     private PillProgressBar _progress = null!;
@@ -111,9 +115,12 @@ public partial class MainForm
         };
 
         _btnRefresh = new ActionButton("更新片源", VectorIconKind.Refresh, Theme.PrimarySoft, Theme.Primary, Theme.SelectionBg, Theme.PrimarySoft);
-        _btnCheck = new ActionButton("开始测活", VectorIconKind.Check, Theme.Online, Color.White, Color.FromArgb(21, 128, 61), Theme.Online);
-        _btnStop = new ActionButton("停止", VectorIconKind.Stop, Theme.ErrorBg, Theme.ErrorText, Color.FromArgb(254, 202, 202), Theme.ErrorBg) { Enabled = false };
+        _btnCheck = new ActionButton("开始测活", VectorIconKind.Check, Theme.Online, Color.White, Theme.OnlineHover, Theme.Online);
+        _btnStop = new ActionButton("停止", VectorIconKind.Stop, Theme.ErrorBg, Theme.ErrorText, Theme.ErrorHover, Theme.ErrorBg) { Enabled = false };
         _btnSummary = new ActionButton("分类统计", VectorIconKind.Summary, Theme.SurfaceMuted, Theme.TextSecondary, Theme.SurfaceHover, Theme.Border);
+        _btnTheme = new ActionButton("皮肤", VectorIconKind.Palette, Theme.PrimarySoft, Theme.Primary, Theme.SelectionBg, Theme.PrimarySoft);
+        _btnFavorites = new ActionButton("收藏", VectorIconKind.Star, Theme.SurfaceMuted, Theme.WarningText, Theme.SurfaceHover, Theme.Border);
+        _btnExport = new ActionButton("导出", VectorIconKind.Export, Theme.SurfaceMuted, Theme.TextSecondary, Theme.SurfaceHover, Theme.Border);
 
         _numericConcurrency = new NumericUpDown
         {
@@ -138,6 +145,9 @@ public partial class MainForm
         actionsFlow.Controls.Add(_btnCheck);
         actionsFlow.Controls.Add(_btnStop);
         actionsFlow.Controls.Add(_btnSummary);
+        actionsFlow.Controls.Add(_btnTheme);
+        actionsFlow.Controls.Add(_btnFavorites);
+        actionsFlow.Controls.Add(_btnExport);
         actionsFlow.Controls.Add(MakeDivider());
         actionsFlow.Controls.Add(MakeNumericPill("并发", _numericConcurrency, 98));
         actionsFlow.Controls.Add(MakeNumericPill("超时(s)", _numericTimeout, 108));
@@ -224,7 +234,7 @@ public partial class MainForm
         ClientSize = new Size(1460, 880);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Theme.Background;
-        Text = "IPTV 直播选台 · 片源分类 / 测活 / 播放";
+        Text = $"IPTV 直播选台 v{Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.0"} · 片源分类 / 测活 / 播放 · lllwwwycyc@gmail.com";
         ResumeLayout(false);
     }
 

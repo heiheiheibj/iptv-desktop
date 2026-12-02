@@ -1,4 +1,7 @@
 using System.Drawing;
+using IptvDesktop.Models;
+using IptvDesktop.Services;
+using IptvDesktop.UI;
 
 namespace IptvDesktop;
 
@@ -8,6 +11,10 @@ internal static class Program
     private static void Main()
     {
         ApplicationConfiguration.Initialize();
+
+        // 主题必须在任何窗体控件创建前应用（InitializeComponent 会读取 Theme.*）。
+        var settings = CacheStore.ReadJson<AppSettings>("settings.json");
+        Theme.Apply(Theme.ResolveFromSettings(settings?.ThemeId, settings?.ThemeFile));
 
         var preferredFonts = new[] { "Source Han Sans SC", "思源黑体", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI" };
         var installed = new HashSet<string>(FontFamily.Families.Select(f => f.Name), StringComparer.OrdinalIgnoreCase);

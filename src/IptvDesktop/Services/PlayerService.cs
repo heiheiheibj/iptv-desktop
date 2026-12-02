@@ -1,3 +1,4 @@
+using System.Net.NetworkInformation;
 using LibVLCSharp.Shared;
 using LibVLCSharp.WinForms;
 using IptvDesktop.Models;
@@ -8,10 +9,17 @@ public sealed class PlayerService : IDisposable
 {
     private readonly VideoView _view;
     private readonly SemaphoreSlim _playGate = new(1, 1);
+    private readonly object _stateLock = new();
+    private readonly object _mediaLock = new();
+    private readonly PlaybackHealthTracker _tracker = new();
+
     private LibVLC? _libVlc;
     private MediaPlayer? _player;
     private Media? _currentMedia;
+    private System.Threading.Timer? _healthTimer;
     private long _playGeneration;
+    private volatile bool _isSwitching;
+    private bool _networkSubscribed;
     private bool _disposed;
 
     // 音量/静音状态本地持有：libvlc 的应用是异步的，读其内部值会滞后，
@@ -21,6 +29,7 @@ public sealed class PlayerService : IDisposable
 
     public event EventHandler<string>? Error;
     public event EventHandler? PlaybackStarted;
+    public event EventHandler<PlaybackStatusInfo>? StatusChanged;
 
     public bool IsReady => _libVlc is not null && _player is not null && !_disposed;
 
@@ -74,10 +83,57 @@ public sealed class PlayerService : IDisposable
                 options.Add($"--plugin-path={pluginDir}");
 
             _libVlc = new LibVLC(options.ToArray());
+            _libVlc.Log += OnVlcLog;
+
             _player = new MediaPlayer(_libVlc);
+            _player.Opening += (_, _) =>
+            {
+                if (!_isSwitching)
+                    UpdateTracker(t => t.OnOpening(DateTime.UtcNow));
+            };
+            _player.Buffering += (_, e) =>
+            {
+                if (!_isSwitching)
+                    UpdateTracker(t => t.OnBuffering(e.Cache, DateTime.UtcNow, IsNetworkAvailable()));
+            };
+            _player.Playing += (_, _) =>
+            {
+                if (_isSwitching)
+                    return;
+                PlaybackStarted?.Invoke(this, EventArgs.Empty);
+                UpdateTracker(t => t.OnPlaying(DateTime.UtcNow));
+            };
+            _player.Paused += (_, _) =>
+            {
+                if (!_isSwitching)
+                    UpdateTracker(t => t.OnPaused(DateTime.UtcNow));
+            };
+            _player.EndReached += (_, _) =>
+            {
+                if (!_isSwitching)
+                    UpdateTracker(t => t.OnEndReached(DateTime.UtcNow, IsNetworkAvailable()));
+            };
             _player.EncounteredError += (_, _) =>
-                Error?.Invoke(this, "播放出错：地址不可达、格式不支持或请求头被拒绝。");
-            _player.Playing += (_, _) => PlaybackStarted?.Invoke(this, EventArgs.Empty);
+            {
+                if (_isSwitching)
+                    return;
+                var info = UpdateTracker(t => t.OnEncounteredError(DateTime.UtcNow, IsNetworkAvailable()));
+                if (info is not null)
+                    Error?.Invoke(this, info.Message);
+            };
+            _player.TimeChanged += (_, e) =>
+            {
+                if (!_isSwitching)
+                    UpdateTracker(t => t.OnTimeChanged(e.Time, DateTime.UtcNow));
+            };
+
+            if (!_networkSubscribed)
+            {
+                NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
+                _networkSubscribed = true;
+            }
+
+            _healthTimer = new System.Threading.Timer(OnHealthTimerTick, null, 1000, 1000);
 
             if (_view.InvokeRequired)
                 _view.Invoke(() => _view.MediaPlayer = _player);
@@ -112,8 +168,15 @@ public sealed class PlayerService : IDisposable
             if (_disposed || generation != Volatile.Read(ref _playGeneration))
                 return;
 
+            _isSwitching = true;
             _player.Stop();
-            _currentMedia?.Dispose();
+            Media? oldMedia;
+            lock (_mediaLock)
+            {
+                oldMedia = _currentMedia;
+                _currentMedia = null;
+            }
+            oldMedia?.Dispose();
 
             if (_disposed || generation != Volatile.Read(ref _playGeneration))
                 return;
@@ -125,8 +188,14 @@ public sealed class PlayerService : IDisposable
                 media.AddOption($":http-referer={referer}");
             media.AddOption(":network-caching=1000");
 
-            _currentMedia = media;
-            _player.Media = media;
+            lock (_mediaLock)
+            {
+                _currentMedia = media;
+                _player.Media = media;
+            }
+
+            UpdateTracker(t => t.BeginPlay(channel.Name, DateTime.UtcNow));
+            _isSwitching = false;
             _player.Play();
 
             _player.Volume = _volume;
@@ -134,6 +203,7 @@ public sealed class PlayerService : IDisposable
         }
         finally
         {
+            _isSwitching = false;
             _playGate.Release();
         }
     }
@@ -143,6 +213,7 @@ public sealed class PlayerService : IDisposable
         if (_player is null || _disposed)
             return;
         Interlocked.Increment(ref _playGeneration);
+        UpdateTracker(t => t.Stop());
         _ = Task.Run(() =>
         {
             try { _player?.Stop(); } catch { }
@@ -157,6 +228,18 @@ public sealed class PlayerService : IDisposable
         Interlocked.Increment(ref _playGeneration);
         try
         {
+            _healthTimer?.Dispose();
+            _healthTimer = null;
+
+            if (_networkSubscribed)
+            {
+                NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
+                _networkSubscribed = false;
+            }
+
+            if (_libVlc is not null)
+                _libVlc.Log -= OnVlcLog;
+
             if (_view.MediaPlayer is not null)
                 _view.MediaPlayer = null;
             // 在后台触发 Stop，最多等 500ms 避免关闭窗口卡死。
@@ -165,7 +248,13 @@ public sealed class PlayerService : IDisposable
                 try
                 {
                     _player?.Stop();
-                    _currentMedia?.Dispose();
+                    Media? media;
+                    lock (_mediaLock)
+                    {
+                        media = _currentMedia;
+                        _currentMedia = null;
+                    }
+                    media?.Dispose();
                     _player?.Dispose();
                     _libVlc?.Dispose();
                 }
@@ -178,6 +267,114 @@ public sealed class PlayerService : IDisposable
         catch
         {
             // 退出时忽略播放器清理异常。
+        }
+    }
+
+    private void OnVlcLog(object? sender, LogEventArgs e)
+    {
+        if (_disposed || _isSwitching)
+            return;
+        if (e.Level is not (LogLevel.Error or LogLevel.Warning))
+            return;
+        var text = string.IsNullOrWhiteSpace(e.Module) ? e.Message : $"{e.Module}: {e.Message}";
+        lock (_stateLock)
+        {
+            _tracker.OnLogMessage(true, text, DateTime.UtcNow);
+        }
+    }
+
+    private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e)
+    {
+        if (_disposed || _isSwitching)
+            return;
+        EvaluateCurrentHealth(e.IsAvailable);
+    }
+
+    private void OnHealthTimerTick(object? state)
+    {
+        if (_disposed || _isSwitching)
+            return;
+        EvaluateCurrentHealth(IsNetworkAvailable());
+    }
+
+    private void EvaluateCurrentHealth(bool isNetworkAvailable)
+    {
+        var player = _player;
+        if (player is null || _disposed || _isSwitching)
+            return;
+
+        PlaybackSnapshot snapshot;
+        try
+        {
+            var mappedState = player.State switch
+            {
+                VLCState.Opening => PlaybackHealthState.Connecting,
+                VLCState.Buffering => PlaybackHealthState.Buffering,
+                VLCState.Playing => PlaybackHealthState.Playing,
+                VLCState.Paused => PlaybackHealthState.Paused,
+                VLCState.Ended => PlaybackHealthState.Ended,
+                VLCState.Error => PlaybackHealthState.Error,
+                _ => PlaybackHealthState.Idle
+            };
+
+            var timeMs = player.Time;
+            var readBytes = 0;
+            var displayedPictures = 0;
+            var playedAudioBuffers = 0;
+            var inputBitrate = 0f;
+
+            lock (_mediaLock)
+            {
+                if (_currentMedia is not null)
+                {
+                    var stats = _currentMedia.Statistics;
+                    readBytes = stats.ReadBytes;
+                    displayedPictures = stats.DisplayedPictures;
+                    playedAudioBuffers = stats.PlayedAudioBuffers;
+                    inputBitrate = stats.InputBitrate;
+                }
+            }
+
+            snapshot = new PlaybackSnapshot(
+                mappedState,
+                timeMs,
+                readBytes,
+                displayedPictures,
+                playedAudioBuffers,
+                inputBitrate);
+        }
+        catch
+        {
+            return;
+        }
+
+        UpdateTracker(t => t.EvaluateHealth(snapshot, DateTime.UtcNow, isNetworkAvailable));
+    }
+
+    private PlaybackStatusInfo? UpdateTracker(Func<PlaybackHealthTracker, PlaybackStatusInfo?> action)
+    {
+        PlaybackStatusInfo? info;
+        lock (_stateLock)
+        {
+            if (_disposed)
+                return null;
+            info = action(_tracker);
+        }
+
+        if (info is not null && !_disposed)
+            StatusChanged?.Invoke(this, info);
+        return info;
+    }
+
+    private static bool IsNetworkAvailable()
+    {
+        try
+        {
+            return NetworkInterface.GetIsNetworkAvailable();
+        }
+        catch
+        {
+            return true;
         }
     }
 }

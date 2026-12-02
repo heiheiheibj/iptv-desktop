@@ -16,7 +16,10 @@ public enum VectorIconKind
     VolumeMute,
     Fullscreen,
     ExitFullscreen,
-    Tv
+    Tv,
+    Palette,
+    Star,
+    Export
 }
 
 public static class AppAssets
@@ -248,6 +251,42 @@ public static class AppAssets
                 g.DrawLines(pen, new[] { new PointF(l + d, b), new PointF(l + d, b - d), new PointF(l, b - d) });
                 break;
             }
+            case VectorIconKind.Star:
+            {
+                DrawStar(g, bounds, color);
+                break;
+            }
+            case VectorIconKind.Export:
+            {
+                g.DrawLines(pen, new[]
+                {
+                    new PointF(x + w * 0.50f, y + h * 0.14f),
+                    new PointF(x + w * 0.50f, y + h * 0.62f)
+                });
+                g.DrawLines(pen, new[]
+                {
+                    new PointF(x + w * 0.32f, y + h * 0.46f),
+                    new PointF(x + w * 0.50f, y + h * 0.64f),
+                    new PointF(x + w * 0.68f, y + h * 0.46f)
+                });
+                g.DrawLines(pen, new[]
+                {
+                    new PointF(x + w * 0.18f, y + h * 0.78f),
+                    new PointF(x + w * 0.18f, y + h * 0.88f),
+                    new PointF(x + w * 0.82f, y + h * 0.88f),
+                    new PointF(x + w * 0.82f, y + h * 0.78f)
+                });
+                break;
+            }
+            case VectorIconKind.Palette:
+            {
+                g.DrawArc(pen, x + w * 0.14f, y + h * 0.14f, w * 0.72f, h * 0.72f, 20, 320);
+                var r = Math.Min(w, h) * 0.10f;
+                g.FillEllipse(brush, x + w * 0.50f - r, y + h * 0.31f - r, r * 2, r * 2);
+                g.FillEllipse(brush, x + w * 0.32f - r, y + h * 0.57f - r, r * 2, r * 2);
+                g.FillEllipse(brush, x + w * 0.68f - r, y + h * 0.57f - r, r * 2, r * 2);
+                break;
+            }
             case VectorIconKind.Tv:
             {
                 var box = new Rectangle((int)(x + w * 0.14f), (int)(y + h * 0.26f), (int)(w * 0.72f), (int)(h * 0.54f));
@@ -261,6 +300,28 @@ public static class AppAssets
         }
 
         g.SmoothingMode = prevSmooth;
+    }
+
+    public static void DrawStar(Graphics g, RectangleF bounds, Color color)
+    {
+        var prev = g.SmoothingMode;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        var cx = bounds.X + bounds.Width / 2f;
+        var cy = bounds.Y + bounds.Height / 2f;
+        var outer = Math.Min(bounds.Width, bounds.Height) / 2f;
+        var inner = outer * 0.44f;
+        var points = new PointF[10];
+        for (var i = 0; i < 10; i++)
+        {
+            var angle = -Math.PI / 2 + i * Math.PI / 5;
+            var radius = i % 2 == 0 ? outer : inner;
+            points[i] = new PointF(
+                cx + (float)(Math.Cos(angle) * radius),
+                cy + (float)(Math.Sin(angle) * radius));
+        }
+        using var brush = new SolidBrush(color);
+        g.FillPolygon(brush, points);
+        g.SmoothingMode = prev;
     }
 
     public static void DrawChannelMonogram(Graphics g, Rectangle bounds, string channelName)
@@ -296,13 +357,29 @@ public static class AppAssets
 
         g.SmoothingMode = SmoothingMode.AntiAlias;
 
-        // Subtle deep gradient backdrop
-        using var bgBrush = new LinearGradientBrush(
-            bounds,
-            Color.FromArgb(13, 20, 38),
-            Color.FromArgb(8, 12, 24),
-            LinearGradientMode.Vertical);
-        g.FillRectangle(bgBrush, bounds);
+        var background = Theme.BackgroundImage;
+        if (background is not null)
+        {
+            // 图片皮肤：等比裁切铺满待机画面，叠深色蒙版保证文字可读。
+            var scale = Math.Max(bounds.Width / (float)background.Width, bounds.Height / (float)background.Height);
+            var width = background.Width * scale;
+            var height = background.Height * scale;
+            var x = bounds.X + (bounds.Width - width) / 2f;
+            var y = bounds.Y + (bounds.Height - height) / 2f;
+            g.DrawImage(background, new RectangleF(x, y, width, height));
+            using var scrim = new SolidBrush(Color.FromArgb(150, Color.Black));
+            g.FillRectangle(scrim, bounds);
+        }
+        else
+        {
+            // Subtle deep gradient backdrop
+            using var bgBrush = new LinearGradientBrush(
+                bounds,
+                Theme.PlayerElevated,
+                Theme.Player,
+                LinearGradientMode.Vertical);
+            g.FillRectangle(bgBrush, bounds);
+        }
 
         // Soft radial glow in center
         var cx = bounds.X + bounds.Width / 2f;
@@ -348,7 +425,7 @@ public static class AppAssets
 
         var subRect = new RectangleF(bounds.X + 20, titleRect.Bottom + 4, bounds.Width - 40, 22);
         using var subBrush = new SolidBrush(Theme.PlayerMuted);
-        g.DrawString("双击画面全屏  ·  M 静音 / 取消静音  ·  ↑ / ↓ 调节音量", Theme.Font(9), subBrush, subRect, sf);
+        g.DrawString("双击画面全屏  ·  M 静音 / 取消静音  ·  ↑ / ↓ 调节音量  ·  全屏 PgUp / PgDn 换台", Theme.Font(9), subBrush, subRect, sf);
     }
 
     private static string GetInitial(string name)

@@ -8,10 +8,18 @@ public sealed class CatalogService
     public const string DefaultSourceUrl = "https://iptv-org.github.io/iptv/index.m3u";
     private const string CatalogFile = "catalog.json";
     private const string SummaryFile = "catalog-summary.txt";
+    private const int LoadTimeoutSeconds = 12;
 
     private readonly HttpClient _httpClient;
+    private readonly Func<bool> _isOnline;
+    private readonly Func<Catalog?> _readCache;
 
-    public CatalogService(HttpClient httpClient) => _httpClient = httpClient;
+    public CatalogService(HttpClient httpClient, Func<bool>? isOnline = null, Func<Catalog?>? readCache = null)
+    {
+        _httpClient = httpClient;
+        _isOnline = isOnline ?? (() => NetworkStatus.IsOnline);
+        _readCache = readCache ?? ReadCachedFromDisk;
+    }
 
     public static HttpClient CreateHttpClient()
     {
@@ -28,7 +36,7 @@ public sealed class CatalogService
 
     public Catalog? LoadCached()
     {
-        var cached = CacheStore.ReadJson<Catalog>(CatalogFile);
+        var cached = _readCache();
         if (cached is not null)
         {
             cached.FromCache = true;
@@ -41,6 +49,8 @@ public sealed class CatalogService
         return cached;
     }
 
+    private static Catalog? ReadCachedFromDisk() => CacheStore.ReadJson<Catalog>(CatalogFile);
+
     public Task<Catalog?> LoadCachedAsync(CancellationToken cancellationToken = default) =>
         Task.Run(LoadCached, cancellationToken);
 
@@ -50,17 +60,38 @@ public sealed class CatalogService
         CancellationToken cancellationToken = default)
     {
         var cached = await LoadCachedAsync(cancellationToken).ConfigureAwait(false);
+
+        if (!_isOnline())
+        {
+            var hasCache = cached is { Channels.Count: > 0 };
+            var reason = hasCache ? "当前离线，显示缓存目录" : "当前离线，暂无缓存目录";
+            if (hasCache)
+            {
+                cached!.FromCache = true;
+                cached.DegradedReason = reason;
+                progress?.Report(reason);
+                return cached;
+            }
+
+            progress?.Report(reason);
+            return EmptyCatalog(reason);
+        }
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(LoadTimeoutSeconds));
+        var token = timeoutCts.Token;
+
         try
         {
             progress?.Report("正在拉取片源…");
             using var request = new HttpRequestMessage(HttpMethod.Get, sourceUrl);
             request.Headers.TryAddWithoutValidation("User-Agent", "IptvDesktop/1.0 (+https://github.com/iptv-org/iptv)");
             using var response = await _httpClient.SendAsync(
-                request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+                request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
 
             progress?.Report("正在解析频道…");
-            var text = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            var text = await response.Content.ReadAsStringAsync(token).ConfigureAwait(false);
 
             // 解析、去重、统计与写盘全在后台线程完成，避免阻塞 UI 线程。
             var catalog = await Task.Run(() =>
@@ -90,21 +121,41 @@ public sealed class CatalogService
                 CacheStore.WriteText(SummaryFile, summary.ToReadableText());
                 progress?.Report($"片源更新完成：新增 {added}，移除 {removed}，现有 {channels.Count} 个频道（跳过 {parsed.SkippedLines} 行）");
                 return result;
-            }, cancellationToken).ConfigureAwait(false);
+            }, token).ConfigureAwait(false);
 
             return catalog;
         }
-        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            var reason = ex is OperationCanceledException
+                ? $"拉取片源超时（{LoadTimeoutSeconds} 秒）"
+                : $"拉取失败（{ex.Message}）";
+
             if (cached is { Channels.Count: > 0 })
             {
                 cached.FromCache = true;
-                progress?.Report($"拉取失败（{ex.Message}），已加载上次缓存：{cached.Channels.Count} 个频道");
+                cached.DegradedReason = $"{reason}，已加载缓存目录";
+                progress?.Report(cached.DegradedReason);
                 return cached;
             }
-            throw;
+
+            // 空目录绝不写回缓存，避免一次失败覆盖历史片源。
+            var empty = EmptyCatalog($"{reason}，暂无缓存目录，请稍后重试");
+            progress?.Report(empty.DegradedReason!);
+            return empty;
         }
     }
+
+    private static Catalog EmptyCatalog(string reason) => new()
+    {
+        DegradedReason = reason,
+        FromCache = false,
+        LoadedAt = DateTimeOffset.UtcNow
+    };
 
     public string? ReadCachedSummary() => CacheStore.ReadText(SummaryFile);
 

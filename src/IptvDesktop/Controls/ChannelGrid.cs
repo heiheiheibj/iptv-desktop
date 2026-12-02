@@ -27,15 +27,21 @@ public sealed class ChannelGrid : DataGridView
     public event EventHandler<Channel>? ChannelActivated;
     public event EventHandler<GridSortRequest>? SortRequested;
     public event EventHandler? ShowAllRequested;
+    public event EventHandler? RetryRequested;
+    public event EventHandler<Channel>? FavoriteToggleRequested;
 
     protected override bool ShowFocusCues => false;
 
     public Func<Channel, CheckResult?>? ResultProvider { get; set; }
+    public Func<Channel, bool>? FavoriteProvider { get; set; }
+
+    private ToolStripMenuItem? _favoriteMenu;
 
     private string? _sortColumn;
     private bool _sortAscending = true;
     private int _hoveredRowIndex = -1;
     private bool _logoInvalidateDirty;
+    private bool _emptyActionIsRetry;
 
     public ChannelGrid()
     {
@@ -88,6 +94,20 @@ public sealed class ChannelGrid : DataGridView
             if (CurrentChannel() is { } ch)
                 ChannelActivated?.Invoke(this, ch);
         });
+        _favoriteMenu = new ToolStripMenuItem("加入收藏", null, (_, _) =>
+        {
+            if (CurrentChannel() is { } ch)
+                FavoriteToggleRequested?.Invoke(this, ch);
+        });
+        _menu.Items.Add(_favoriteMenu);
+        _menu.Opening += (_, _) =>
+        {
+            var channel = CurrentChannel();
+            if (_favoriteMenu is not null)
+                _favoriteMenu.Text = channel is not null && FavoriteProvider?.Invoke(channel) is true
+                    ? "取消收藏"
+                    : "加入收藏";
+        };
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add("复制播放地址", null, (_, _) => CopyCurrent("url"));
         _menu.Items.Add("复制频道名称", null, (_, _) => CopyCurrent("name"));
@@ -107,7 +127,12 @@ public sealed class ChannelGrid : DataGridView
         BuildEmptyState();
     }
 
-    public void SetRows(IReadOnlyList<Channel> rows, string? emptyTitle = null, string? emptyHint = null, bool showResetAction = false)
+    public void SetRows(
+        IReadOnlyList<Channel> rows,
+        string? emptyTitle = null,
+        string? emptyHint = null,
+        bool showResetAction = false,
+        bool showRetryAction = false)
     {
         _rows.Clear();
         _rows.AddRange(rows);
@@ -118,7 +143,9 @@ public sealed class ChannelGrid : DataGridView
         {
             _emptyTitle.Text = emptyTitle ?? "没有符合当前筛选条件的频道";
             _emptyHint.Text = emptyHint ?? "可尝试清空搜索词、调整国家/分类筛选，或切换为「全部」状态查看。";
-            _emptyAction.Visible = showResetAction;
+            _emptyActionIsRetry = showRetryAction;
+            _emptyAction.Text = showRetryAction ? "重新加载片源" : "显示全部频道";
+            _emptyAction.Visible = showResetAction || showRetryAction;
             _emptyState.Visible = true;
             _emptyState.BringToFront();
         }
@@ -146,6 +173,18 @@ public sealed class ChannelGrid : DataGridView
     {
         var index = CurrentRow?.Index ?? -1;
         return index >= 0 && index < _rows.Count ? _rows[index] : null;
+    }
+
+    /// <summary>将列表选中行定位到指定频道并滚动到可见区域。</summary>
+    public void SelectChannel(Channel channel)
+    {
+        var index = _rows.FindIndex(c => ReferenceEquals(c, channel) ||
+            (!string.IsNullOrEmpty(c.Id) && c.Id.Equals(channel.Id, StringComparison.OrdinalIgnoreCase)));
+        if (index < 0 || index >= RowCount)
+            return;
+        CurrentCell = Rows[index].Cells[0];
+        Rows[index].Selected = true;
+        try { FirstDisplayedScrollingRowIndex = index; } catch { /* 虚拟列表尚未布局时忽略 */ }
     }
 
     protected override void OnResize(EventArgs e)
@@ -317,6 +356,14 @@ public sealed class ChannelGrid : DataGridView
         {
             e.Handled = true;
             var rect = new Rectangle(e.CellBounds.X + 8, e.CellBounds.Y, Math.Max(0, e.CellBounds.Width - 14), e.CellBounds.Height);
+            var favorite = FavoriteProvider?.Invoke(channel) is true;
+            if (favorite)
+            {
+                AppAssets.DrawStar(e.Graphics,
+                    new RectangleF(rect.X, rect.Y + (rect.Height - 14) / 2f, 14, 14), Theme.Warning);
+                rect.X += 17;
+                rect.Width = Math.Max(0, rect.Width - 17);
+            }
             TextRenderer.DrawText(e.Graphics, channel.Name, Theme.Font(9.5f, FontStyle.Bold), rect, Theme.Text,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
             return;
@@ -504,7 +551,13 @@ public sealed class ChannelGrid : DataGridView
         _emptyAction.Cursor = Cursors.Hand;
         _emptyAction.FlatAppearance.BorderSize = 0;
         _emptyAction.FlatAppearance.MouseOverBackColor = Theme.PrimaryHover;
-        _emptyAction.Click += (_, _) => ShowAllRequested?.Invoke(this, EventArgs.Empty);
+        _emptyAction.Click += (_, _) =>
+        {
+            if (_emptyActionIsRetry)
+                RetryRequested?.Invoke(this, EventArgs.Empty);
+            else
+                ShowAllRequested?.Invoke(this, EventArgs.Empty);
+        };
 
         _emptyState.Controls.Add(iconPanel);
         _emptyState.Controls.Add(_emptyTitle);

@@ -24,6 +24,9 @@ public sealed class PlayerPanel : UserControl
 
     private bool _isPlaying;
     private bool _isMuted;
+    private bool _isFullscreen;
+    private string? _faultText;
+    private bool _faultIsFatal;
 
     public event EventHandler? FullscreenRequested;
     public event EventHandler? StopRequested;
@@ -76,6 +79,8 @@ public sealed class PlayerPanel : UserControl
         _osd.ForeColor = Theme.PlayerText;
         _osd.Font = Theme.Font(9.5f, FontStyle.Bold);
         _osd.TextAlign = ContentAlignment.MiddleCenter;
+        _osd.AutoEllipsis = true;
+        _osd.Padding = new Padding(12, 0, 12, 0);
         _osd.Visible = false;
         _stage.Controls.Add(_osd);
 
@@ -88,7 +93,10 @@ public sealed class PlayerPanel : UserControl
         _osdTimer.Tick += (_, _) =>
         {
             _osdTimer.Stop();
-            _osd.Visible = false;
+            if (_isFullscreen && !string.IsNullOrEmpty(_faultText))
+                ApplyFaultOsd();
+            else
+                _osd.Visible = false;
         };
     }
 
@@ -226,11 +234,15 @@ public sealed class PlayerPanel : UserControl
         if (channel is null)
         {
             _isPlaying = false;
+            _faultText = null;
+            _faultIsFatal = false;
             _nowPlaying.Text = "未选择频道";
             _nowPlaying.ForeColor = Theme.PlayerMuted;
             _btnStop.Visible = false;
             _idleStage.Visible = true;
             _idleStage.BringToFront();
+            if (_isFullscreen && !_osdTimer.Enabled)
+                _osd.Visible = false;
         }
         else
         {
@@ -262,22 +274,76 @@ public sealed class PlayerPanel : UserControl
             Player.Volume = _volume.Value;
     }
 
-    /// <summary>显示 OSD 提示，3.6 秒后自动隐藏。</summary>
-    public void ShowOsd(string text)
+    /// <summary>显示 OSD 提示，默认 3.6 秒后自动隐藏；若全屏且存在故障则恢复故障提示。</summary>
+    public void ShowOsd(string text, int durationMs = 3600)
     {
+        _osd.BackColor = Color.FromArgb(215, 15, 23, 42);
+        _osd.ForeColor = Theme.PlayerText;
         _osd.Text = text;
         _osd.Visible = true;
         _osd.BringToFront();
         _osdTimer.Stop();
+        _osdTimer.Interval = durationMs;
         _osdTimer.Start();
     }
 
-    /// <summary>切换全屏模式：隐藏控制栏并显示快捷键提示，退出时恢复。</summary>
+    /// <summary>设置或清除全屏底部 OSD 区域的播放故障提示。</summary>
+    public void SetPlaybackFault(string? message, bool isFatal, bool notifyRecovery = false)
+    {
+        var hadFault = !string.IsNullOrEmpty(_faultText);
+        _faultText = string.IsNullOrWhiteSpace(message) ? null : message;
+        _faultIsFatal = isFatal && _faultText is not null;
+
+        if (!_isFullscreen)
+            return;
+
+        if (_faultText is not null)
+        {
+            _osdTimer.Stop();
+            ApplyFaultOsd();
+        }
+        else if (hadFault)
+        {
+            if (notifyRecovery)
+                ShowOsd("● 网络已恢复，继续播放", 2000);
+            else if (!_osdTimer.Enabled)
+                _osd.Visible = false;
+        }
+    }
+
+    private void ApplyFaultOsd()
+    {
+        if (string.IsNullOrEmpty(_faultText))
+            return;
+
+        if (_faultIsFatal)
+        {
+            _osd.BackColor = Color.FromArgb(228, 127, 29, 29);
+            _osd.ForeColor = Color.FromArgb(254, 226, 226);
+            _osd.Text = $"✕ {_faultText}";
+        }
+        else
+        {
+            _osd.BackColor = Color.FromArgb(228, 120, 53, 15);
+            _osd.ForeColor = Color.FromArgb(254, 243, 199);
+            _osd.Text = $"⚠ {_faultText}";
+        }
+        _osd.Visible = true;
+        _osd.BringToFront();
+    }
+
+    /// <summary>切换全屏模式：隐藏控制栏并显示快捷键或故障提示，退出时恢复。</summary>
     public void SetFullscreenMode(bool fullscreen)
     {
+        _isFullscreen = fullscreen;
         _controlBar.Visible = !fullscreen;
         if (fullscreen)
-            ShowOsd("双击或按 ESC 退出全屏 ｜ ↑ 加大音量 ｜ ↓ 降低音量直至静音 ｜ M 静音 / 取消静音");
+        {
+            if (!string.IsNullOrEmpty(_faultText))
+                ApplyFaultOsd();
+            else
+                ShowOsd("双击或按 ESC 退出全屏 ｜ ↑ 加大音量 ｜ ↓ 降低音量直至静音 ｜ M 静音 / 取消静音");
+        }
         else
         {
             _osdTimer.Stop();
@@ -290,6 +356,8 @@ public sealed class PlayerPanel : UserControl
         _status.Text = message;
         _overlay.Visible = true;
         _overlay.BringToFront();
+        if (_osd.Visible)
+            _osd.BringToFront();
     }
 
     public void HideStatus() => _overlay.Visible = false;

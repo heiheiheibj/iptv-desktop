@@ -9,8 +9,19 @@ namespace IptvDesktop;
 
 public partial class MainForm : Form, IMessageFilter
 {
-    private const int WmKeyDown = 0x0100;
+    private enum StatusSeverity
+    {
+        Normal,
+        Playing,
+        Warning,
+        Error
+    }
 
+    private const int WmKeyDown = 0x0100;
+    private const int MaxVisibleRows = 600;
+
+    private readonly ContextMenuStrip _themeMenu = new();
+    private readonly FavoriteStore _favorites = new();
     private readonly HttpClient _httpClient = CatalogService.CreateHttpClient();
     private readonly CatalogService _catalogService;
     private readonly ChannelChecker _checker;
@@ -25,12 +36,21 @@ public partial class MainForm : Form, IMessageFilter
     private PlayerService? _player;
     private string? _gridSortColumn;
     private bool _gridSortAscending = true;
+    private Channel? _currentChannel;
+    private bool _onlyFavorites;
+    private bool _degradedNoCatalog;
+    private bool _autoRetriedNoCatalog;
+    private bool _loadInProgress;
     private bool _isFullscreen;
+    private bool _hasPlaybackFault;
+    private bool _isChannelActive;
     private FormWindowState _savedWindowState;
     private FormBorderStyle _savedBorderStyle;
     private Rectangle _savedBounds;
     private Padding _savedPlayerPadding;
     private Padding _savedContent2Padding;
+    private string _themeId = "light";
+    private string? _themeFile;
 
     public MainForm()
     {
@@ -42,10 +62,25 @@ public partial class MainForm : Form, IMessageFilter
 
         _grid.ResultProvider = channel =>
             _results.TryGetValue(channel.Id, out var result) ? result : null;
+        _grid.FavoriteProvider = channel => _favorites.Contains(channel.Id);
+        _grid.FavoriteToggleRequested += (_, channel) =>
+        {
+            var added = _favorites.Toggle(channel.Id);
+            _grid.Invalidate();
+            SetStatus(added ? $"已加入收藏：{channel.Name}" : $"已取消收藏：{channel.Name}");
+            if (_onlyFavorites)
+                _ = ApplyFilterAsync();
+        };
 
         _filterPanel.Changed += (_, _) => _ = ApplyFilterAsync();
         _grid.ChannelActivated += (_, channel) => PlayChannel(channel);
-        _grid.ShowAllRequested += (_, _) => _filterPanel.Clear();
+        _grid.ShowAllRequested += (_, _) =>
+        {
+            _onlyFavorites = false;
+            _btnFavorites.Text = "收藏";
+            _btnFavorites.Invalidate();
+            _filterPanel.Clear();
+        };
         _grid.SortRequested += (_, req) =>
         {
             _gridSortColumn = req.Column;
@@ -53,18 +88,75 @@ public partial class MainForm : Form, IMessageFilter
             _ = ApplyFilterAsync();
         };
         _playerPanel.FullscreenRequested += (_, _) => ToggleFullscreen();
-        _playerPanel.StopRequested += (_, _) =>
-        {
-            _player?.Stop();
-            SetStatus("已停止播放");
-        };
+        _playerPanel.StopRequested += (_, _) => StopPlayback();
 
         _btnRefresh.Click += (_, _) => _ = LoadCatalogAsync(forceRefresh: true);
         _btnCheck.Click += (_, _) => _ = StartCheckAsync();
         _btnStop.Click += (_, _) => _checkCts?.Cancel();
         _btnSummary.Click += (_, _) => ShowSummary();
+        _btnTheme.Click += (_, _) => ShowThemeMenu();
+        _btnFavorites.Click += (_, _) =>
+        {
+            _onlyFavorites = !_onlyFavorites;
+            _btnFavorites.Text = _onlyFavorites ? "收藏中" : "收藏";
+            _btnFavorites.Invalidate();
+            _ = ApplyFilterAsync();
+            SetStatus(_onlyFavorites
+                ? $"只看收藏：{_favorites.Ids.Count} 个频道"
+                : "已显示全部频道");
+        };
+        _btnExport.Click += (_, _) => ExportCurrentPlaylist();
+
+        _grid.RetryRequested += (_, _) => _ = LoadCatalogAsync(forceRefresh: true);
+        NetworkStatus.Changed += OnNetworkAvailabilityChanged;
+
+        // 构造完成即给出可交互的加载占位，避免白屏等待。
+        _grid.SetRows(
+            Array.Empty<Channel>(),
+            "正在加载频道目录…",
+            "正在读取本地缓存并准备播放器，请稍候。");
+        _channelCountBadge.Text = "正在读取缓存…";
 
         Application.AddMessageFilter(this);
+    }
+
+    private void ShowThemeMenu()
+    {
+        _themeMenu.Items.Clear();
+
+        foreach (var palette in Theme.BuiltIn)
+            AddThemeMenuItem(palette, themeFile: null);
+
+        var customThemes = Theme.LoadCustomThemes();
+        if (customThemes.Count > 0)
+            _themeMenu.Items.Add(new ToolStripSeparator());
+        foreach (var palette in customThemes)
+            AddThemeMenuItem(palette, themeFile: palette.Id + ".json");
+
+        _themeMenu.Show(Cursor.Position);
+    }
+
+    private void AddThemeMenuItem(ThemePalette palette, string? themeFile)
+    {
+        var isCurrent = string.IsNullOrEmpty(_themeFile)
+            ? themeFile is null && palette.Id.Equals(_themeId, StringComparison.OrdinalIgnoreCase)
+            : themeFile is not null && themeFile.Equals(_themeFile, StringComparison.OrdinalIgnoreCase);
+        var item = new ToolStripMenuItem(palette.DisplayName) { Checked = isCurrent };
+        item.Click += (_, _) => SelectTheme(palette.Id, themeFile);
+        _themeMenu.Items.Add(item);
+    }
+
+    private void SelectTheme(string themeId, string? themeFile)
+    {
+        _themeId = themeId;
+        _themeFile = themeFile;
+        var settings = CacheStore.ReadJson<AppSettings>("settings.json") ?? new AppSettings();
+        settings.ThemeId = themeId;
+        settings.ThemeFile = themeFile;
+        settings.UpdatedAtUtc = DateTimeOffset.UtcNow;
+        CacheStore.WriteJson("settings.json", settings);
+        MessageBox.Show(this, "皮肤已切换，重启程序后生效。", "IPTV 播放器",
+            MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     protected override void OnHandleCreated(EventArgs e)
@@ -97,6 +189,12 @@ public partial class MainForm : Form, IMessageFilter
             case Keys.Down:
                 AdjustVolume(-5);
                 return true;
+            case Keys.Prior:  // PageUp：上一个频道
+                SwitchChannel(-1);
+                return true;
+            case Keys.Next:   // PageDown：下一个频道
+                SwitchChannel(1);
+                return true;
             default:
                 return false;
         }
@@ -105,6 +203,7 @@ public partial class MainForm : Form, IMessageFilter
     protected override async void OnLoad(EventArgs e)
     {
         base.OnLoad(e);
+        SetStatus("正在读取本地缓存…");
         ActiveControl = _grid;
 
         _player = new PlayerService(_playerPanel.View);
@@ -114,6 +213,13 @@ public partial class MainForm : Form, IMessageFilter
                 BeginInvoke(() => ShowPlayerError(message));
             else
                 ShowPlayerError(message);
+        };
+        _player.StatusChanged += (_, info) =>
+        {
+            if (InvokeRequired)
+                BeginInvoke(() => HandlePlaybackStatus(info));
+            else
+                HandlePlaybackStatus(info);
         };
         _playerPanel.Player = _player;
 
@@ -129,6 +235,8 @@ public partial class MainForm : Form, IMessageFilter
 
         if (!playerReady)
             _playerPanel.ShowStatus("播放器初始化失败：请确认 VLC 运行库随程序一起发布。");
+        _themeId = settings?.ThemeId ?? Theme.Current.Id;
+        _themeFile = settings?.ThemeFile;
         if (settings is not null && _player.IsReady)
         {
             _player.Volume = Math.Clamp(settings.Volume, 0, 125);
@@ -137,6 +245,9 @@ public partial class MainForm : Form, IMessageFilter
         _playerPanel.SyncFromPlayer();
 
         var cachedCatalog = await cachedCatalogTask;
+        if (!NetworkStatus.IsOnline && cachedCatalog is not null)
+            cachedCatalog.DegradedReason = "当前离线，显示缓存目录";
+
         if (cachedCatalog is { Channels.Count: > 0 })
         {
             ApplyCatalog(cachedCatalog);
@@ -144,7 +255,7 @@ public partial class MainForm : Form, IMessageFilter
                 _filterPanel.SetStatusFilter("全部", notify: false);
             await ApplyFilterAsync();
             _ = CacheLogosAsync();
-            SetStatus($"已秒开缓存目录：{cachedCatalog.Channels.Count:N0} 个频道（可点击「更新片源」同步最新）");
+            SetStatus(FormatCatalogStatus(cachedCatalog));
         }
         else
         {
@@ -163,8 +274,38 @@ public partial class MainForm : Form, IMessageFilter
         ActiveControl = _grid;
     }
 
+    private void StopPlayback()
+    {
+        _currentChannel = null;
+        _hasPlaybackFault = false;
+        _isChannelActive = false;
+        _playerPanel.SetPlaybackFault(null, isFatal: false);
+        _playerPanel.HideStatus();
+        _player?.Stop();
+        SetStatus("已停止播放");
+    }
+
     protected override void OnKeyDown(KeyEventArgs e)
     {
+        if (!_isFullscreen && e.Control && e.KeyCode == Keys.F)
+        {
+            _filterPanel.FocusSearch();
+            e.Handled = true;
+            return;
+        }
+        if (e.KeyCode == Keys.F5)
+        {
+            _ = LoadCatalogAsync(forceRefresh: true);
+            e.Handled = true;
+            return;
+        }
+        if (!_isFullscreen && e.KeyCode == Keys.Space && ActiveControl is not TextBoxBase
+            && ActiveControl is not NumericUpDown && ActiveControl is not ComboBox)
+        {
+            StopPlayback();
+            e.Handled = true;
+            return;
+        }
         if (_isFullscreen && e.KeyCode == Keys.Escape)
         {
             ToggleFullscreen();
@@ -207,6 +348,26 @@ public partial class MainForm : Form, IMessageFilter
             _player.Mute = false;
         _playerPanel.SyncFromPlayer();
         _playerPanel.ShowOsd(_player.Mute ? "静音" : $"音量：{volume}%");
+    }
+
+    /// <summary>在当前筛选结果中切换频道，到头/到尾循环。</summary>
+    private void SwitchChannel(int delta)
+    {
+        if (_view.Count == 0 || _player is not { IsReady: true })
+        {
+            _playerPanel.ShowOsd("当前没有可切换的频道");
+            return;
+        }
+        var currentIndex = _currentChannel is null
+            ? -1
+            : _view.FindIndex(c => c.Id.Equals(_currentChannel.Id, StringComparison.OrdinalIgnoreCase));
+        var next = currentIndex < 0
+            ? (delta > 0 ? 0 : _view.Count - 1)
+            : (currentIndex + delta + _view.Count) % _view.Count;
+        var channel = _view[next];
+        PlayChannel(channel);
+        _grid.SelectChannel(channel);
+        _playerPanel.ShowOsd($"频道 {next + 1}/{_view.Count}：{channel.Name}");
     }
 
     private void ToggleMute()
@@ -260,11 +421,15 @@ public partial class MainForm : Form, IMessageFilter
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         Application.RemoveMessageFilter(this);
+        NetworkStatus.Changed -= OnNetworkAvailabilityChanged;
+        _themeMenu.Dispose();
         if (_player is { IsReady: true })
             CacheStore.WriteJson("settings.json", new AppSettings
             {
                 Volume = _player.Volume,
                 Muted = _player.Mute,
+                ThemeId = _themeId,
+                ThemeFile = _themeFile,
                 UpdatedAtUtc = DateTimeOffset.UtcNow
             });
         _checkCts?.Cancel();
@@ -294,6 +459,7 @@ public partial class MainForm : Form, IMessageFilter
         _loadCts?.Dispose();
         _loadCts = new CancellationTokenSource();
         _btnRefresh.Enabled = false;
+        _loadInProgress = true;
 
         try
         {
@@ -302,19 +468,33 @@ public partial class MainForm : Form, IMessageFilter
                 new Progress<string>(SetStatus),
                 _loadCts.Token);
 
-            if (!catalog.FromCache)
+            if (!catalog.FromCache && catalog.Channels.Count > 0)
                 _results = await Task.Run(
                     () => _checker.PruneResults(catalog.Channels.Select(c => c.Id)), _loadCts.Token);
 
             ApplyCatalog(catalog);
+            _degradedNoCatalog = catalog.Channels.Count == 0;
+            if (!_degradedNoCatalog)
+                _autoRetriedNoCatalog = false;
+
             if (!_results.Values.Any(r => r.IsOnline))
                 _filterPanel.SetStatusFilter("全部", notify: false);
 
             await ApplyFilterAsync();
-            _ = CacheLogosAsync();
-            SetStatus(catalog.FromCache
-                ? $"已加载缓存目录：{catalog.Channels.Count:N0} 个频道"
-                : $"片源已更新：新增 {catalog.AddedSincePrevious}，移除 {catalog.RemovedSincePrevious}，现有 {catalog.Channels.Count:N0} 个频道");
+            if (_degradedNoCatalog && catalog.DegradedReason is { Length: > 0 } reason)
+            {
+                _grid.SetRows(
+                    Array.Empty<Channel>(),
+                    "暂时没有频道目录",
+                    $"{reason}。网络恢复后可点击下方按钮重试。",
+                    showRetryAction: true);
+            }
+            else
+            {
+                _ = CacheLogosAsync();
+            }
+
+            SetStatus(FormatCatalogStatus(catalog));
         }
         catch (OperationCanceledException)
         {
@@ -322,19 +502,71 @@ public partial class MainForm : Form, IMessageFilter
         }
         catch (Exception ex)
         {
+            _degradedNoCatalog = _catalog is not { Channels.Count: > 0 };
             SetStatus($"片源加载失败：{ex.Message}");
-            MessageBox.Show(this, $"无法加载片源：{ex.Message}", "IPTV 播放器", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            if (_degradedNoCatalog)
+            {
+                _grid.SetRows(
+                    Array.Empty<Channel>(),
+                    "片源加载失败",
+                    $"{ex.Message}。可点击下方按钮重试。",
+                    showRetryAction: true);
+            }
         }
         finally
         {
+            _loadInProgress = false;
             _btnRefresh.Enabled = true;
         }
+    }
+
+    private static string FormatCatalogStatus(Catalog catalog)
+    {
+        if (catalog.DegradedReason is { Length: > 0 } reason)
+            return $"{reason}：{catalog.Channels.Count:N0} 个频道";
+        return catalog.FromCache
+            ? $"已加载缓存目录：{catalog.Channels.Count:N0} 个频道"
+            : $"片源已更新：新增 {catalog.AddedSincePrevious}，移除 {catalog.RemovedSincePrevious}，现有 {catalog.Channels.Count:N0} 个频道";
+    }
+
+    private void OnNetworkAvailabilityChanged(object? sender, EventArgs e)
+    {
+        if (IsDisposed)
+            return;
+        if (InvokeRequired)
+        {
+            BeginInvoke(() => OnNetworkAvailabilityChanged(sender, e));
+            return;
+        }
+
+        if (!NetworkStatus.IsOnline)
+        {
+            _checkCts?.Cancel();
+            _logoCts?.Cancel();
+            SetStatus("网络已断开：缓存目录仍可浏览，测活与台标缓存已暂停。", StatusSeverity.Warning);
+            return;
+        }
+
+        if (_degradedNoCatalog && !_autoRetriedNoCatalog && !_loadInProgress)
+        {
+            _autoRetriedNoCatalog = true;
+            SetStatus("网络已恢复，正在重试片源…");
+            _ = LoadCatalogAsync(forceRefresh: true);
+            return;
+        }
+
+        SetStatus("网络已恢复，可点击「更新片源」同步最新频道。");
     }
 
     private async Task StartCheckAsync()
     {
         if (_catalog is null || !_btnCheck.Enabled)
             return;
+        if (!NetworkStatus.IsOnline)
+        {
+            SetStatus("当前离线，已跳过测活；网络恢复后可重试。", StatusSeverity.Warning);
+            return;
+        }
 
         var targets = _view.Count > 0 ? _view.ToList() : _catalog.Channels.ToList();
         if (targets.Count == 0)
@@ -382,8 +614,7 @@ public partial class MainForm : Form, IMessageFilter
         }
         catch (Exception ex)
         {
-            SetStatus($"检测失败：{ex.Message}");
-            MessageBox.Show(this, $"检测失败：{ex.Message}", "IPTV 播放器", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            SetStatus($"检测失败：{ex.Message}", StatusSeverity.Warning);
         }
         finally
         {
@@ -399,19 +630,24 @@ public partial class MainForm : Form, IMessageFilter
     {
         if (_catalog is null || _logoCaching)
             return;
+        if (!NetworkStatus.IsOnline)
+        {
+            SetStatus("当前离线，已跳过台标缓存。", isBackground: true);
+            return;
+        }
 
         _logoCaching = true;
         _logoCts?.Dispose();
         _logoCts = new CancellationTokenSource();
         var progress = new Progress<(int Done, int Total)>(p =>
-            SetStatus($"后台缓存台标 {p.Done}/{p.Total}"));
+            SetStatus($"后台缓存台标 {p.Done}/{p.Total}", isBackground: true));
 
         try
         {
             var saved = await LogoStore.CacheAllAsync(
                 _catalog.Channels, 8, progress, _logoCts.Token);
             if (saved > 0)
-                SetStatus($"台标缓存完成：新保存 {saved} 个");
+                SetStatus($"台标缓存完成：新保存 {saved} 个", isBackground: true);
         }
         catch (OperationCanceledException)
         {
@@ -433,7 +669,12 @@ public partial class MainForm : Form, IMessageFilter
             return;
 
         var criteria = _filterPanel.GetCriteria();
-        var channelsSnapshot = _catalog.Channels;
+        var favoriteIds = _onlyFavorites
+            ? new HashSet<string>(_favorites.Ids, StringComparer.OrdinalIgnoreCase)
+            : null;
+        IReadOnlyList<Channel> channelsSnapshot = favoriteIds is null
+            ? _catalog.Channels
+            : _catalog.Channels.Where(c => favoriteIds.Contains(c.Id)).ToArray();
         var resultsSnapshot = _results;
         var sortCol = _gridSortColumn;
         var sortAsc = _gridSortAscending;
@@ -462,12 +703,15 @@ public partial class MainForm : Form, IMessageFilter
             _grid.SetRows(
                 _view,
                 emptyTitle: "没有符合当前筛选条件的频道",
-                emptyHint: criteria.OnlyOnline || criteria.StatusFilter == "在线"
-                    ? "当前只显示「在线」频道。可先点击「开始测活」，或点击下方按钮查看全部频道。"
-                    : "可尝试缩短关键字、取消部分国家或分类勾选。",
+                emptyHint: _onlyFavorites
+                    ? "还没有收藏频道。右键任意频道选择「加入收藏」，或点击工具栏「收藏」返回全部频道。"
+                    : criteria.OnlyOnline || criteria.StatusFilter == "在线"
+                        ? "当前只显示「在线」频道。可先点击「开始测活」，或点击下方按钮查看全部频道。"
+                        : "可尝试缩短关键字、取消部分国家或分类勾选。",
                 showResetAction: true);
 
-            SetStatus($"显示 {_view.Count:N0} / {channelsSnapshot.Count:N0} 个频道（{elapsedMs} ms）");
+            if (!_hasPlaybackFault)
+                SetStatus($"显示 {_view.Count:N0} / {channelsSnapshot.Count:N0} 个频道（{elapsedMs} ms）");
         }
         catch (OperationCanceledException)
         {
@@ -576,13 +820,13 @@ public partial class MainForm : Form, IMessageFilter
                 "Latency" => OrderByKey(list, c => LatencyRank(results, c), sortAscending),
                 _ => list
             };
-            return sorted.ToList();
+            return sorted.Take(MaxVisibleRows).ToList();
         }
 
         if (criteria.SortByLatency)
-            return list.OrderBy(c => LatencyRank(results, c)).ToList();
+            return list.OrderBy(c => LatencyRank(results, c)).Take(MaxVisibleRows).ToList();
 
-        return list;
+        return list.Take(MaxVisibleRows).ToList();
     }
 
     private void PlayChannel(Channel channel) => _ = PlayChannelAsync(channel);
@@ -596,19 +840,57 @@ public partial class MainForm : Form, IMessageFilter
         }
         try
         {
+            _currentChannel = channel;
+            _hasPlaybackFault = false;
+            _isChannelActive = true;
+            _playerPanel.SetPlaybackFault(null, isFatal: false);
             _playerPanel.HideStatus();
             _playerPanel.SetNowPlaying(channel);
             SetStatus($"正在连接：{channel.Name}");
             await _player.PlayAsync(channel);
             if (!IsDisposed)
-            {
                 _playerPanel.SyncFromPlayer();
-                SetStatus($"正在播放：{channel.Name}");
-            }
         }
         catch (Exception ex)
         {
             ShowPlayerError(ex.Message);
+        }
+    }
+
+    private void ExportCurrentPlaylist()
+    {
+        if (_view.Count == 0)
+        {
+            SetStatus("当前列表为空，没有可导出的频道");
+            return;
+        }
+        using var dialog = new SaveFileDialog
+        {
+            Title = "导出当前频道列表",
+            Filter = "M3U 播放列表 (*.m3u)|*.m3u|文本文件 (*.txt)|*.txt",
+            FileName = $"iptv-{DateTime.Now:yyyyMMdd-HHmm}.m3u"
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+            return;
+
+        try
+        {
+            var lines = new List<string>(_view.Count * 2 + 1) { "#EXTM3U" };
+            foreach (var channel in _view)
+            {
+                static string Attr(string? value) => (value ?? string.Empty).Replace("\"", "&quot;");
+                lines.Add($"#EXTINF:-1 tvg-id=\"{Attr(channel.Id)}\" tvg-logo=\"{Attr(channel.Logo)}\" " +
+                          $"tvg-country=\"{Attr(channel.CountryCode)}\" tvg-language=\"{Attr(channel.Language)}\" " +
+                          $"group-title=\"{Attr(channel.CategoryText)}\",{channel.Name}");
+                lines.Add(channel.Url);
+            }
+            File.WriteAllLines(dialog.FileName, lines, new System.Text.UTF8Encoding(false));
+            SetStatus($"已导出 {_view.Count:N0} 个频道：{dialog.FileName}");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"导出失败：{ex.Message}", "IPTV 播放器",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }
 
@@ -622,22 +904,82 @@ public partial class MainForm : Form, IMessageFilter
         SetStatus($"分类统计文件：{CacheStore.PathFor("catalog-summary.txt")}");
     }
 
-    private void ShowPlayerError(string message)
+    private void HandlePlaybackStatus(PlaybackStatusInfo info)
     {
-        _playerPanel.ShowStatus(message);
-        SetStatus(message);
+        if (IsDisposed)
+            return;
+
+        var wasFault = _hasPlaybackFault;
+        _hasPlaybackFault = info.IsFault;
+        _isChannelActive = info.State is not PlaybackHealthState.Idle;
+
+        if (info.IsFault)
+        {
+            var severity = info.IsFatal ? StatusSeverity.Error : StatusSeverity.Warning;
+            var prefix = info.IsFatal ? "✕ " : "⚠ ";
+            SetStatus($"{prefix}{info.Message}", severity);
+            _playerPanel.SetPlaybackFault(info.Message, info.IsFatal);
+            if (info.State == PlaybackHealthState.Error)
+                _playerPanel.ShowStatus(info.Message);
+        }
+        else
+        {
+            var severity = info.State == PlaybackHealthState.Playing
+                ? StatusSeverity.Playing
+                : StatusSeverity.Normal;
+            SetStatus(info.Message, severity);
+            _playerPanel.SetPlaybackFault(
+                null,
+                isFatal: false,
+                notifyRecovery: wasFault && info.State == PlaybackHealthState.Playing);
+            if (info.State is PlaybackHealthState.Playing or PlaybackHealthState.Connecting or PlaybackHealthState.Idle)
+                _playerPanel.HideStatus();
+        }
     }
 
-    private void SetStatus(string text)
+    private void ShowPlayerError(string message)
+    {
+        _hasPlaybackFault = true;
+        _playerPanel.SetPlaybackFault(message, isFatal: true);
+        _playerPanel.ShowStatus(message);
+        SetStatus($"✕ {message}", StatusSeverity.Error);
+    }
+
+    private void SetStatus(string text) => SetStatus(text, StatusSeverity.Normal);
+
+    private void SetStatus(string text, StatusSeverity severity = StatusSeverity.Normal, bool isBackground = false)
     {
         if (IsDisposed || _statusLabel.IsDisposed)
             return;
         if (InvokeRequired)
         {
-            BeginInvoke(() => SetStatus(text));
+            BeginInvoke(() => SetStatus(text, severity, isBackground));
             return;
         }
+
+        if (isBackground && (_hasPlaybackFault || _isChannelActive))
+            return;
+
         _statusLabel.Text = text;
+        switch (severity)
+        {
+            case StatusSeverity.Error:
+                _statusLabel.ForeColor = Theme.ErrorText;
+                _statusLabel.Font = Theme.Font(8.5f, FontStyle.Bold);
+                break;
+            case StatusSeverity.Warning:
+                _statusLabel.ForeColor = Theme.WarningText;
+                _statusLabel.Font = Theme.Font(8.5f, FontStyle.Bold);
+                break;
+            case StatusSeverity.Playing:
+                _statusLabel.ForeColor = Theme.OnlineText;
+                _statusLabel.Font = Theme.Font(8.5f, FontStyle.Bold);
+                break;
+            default:
+                _statusLabel.ForeColor = Theme.TextSecondary;
+                _statusLabel.Font = Theme.Font(8.5f);
+                break;
+        }
     }
 
     private static bool Contains(string? source, string query) =>
