@@ -119,6 +119,22 @@ public sealed class ChannelChecker
         return new Dictionary<string, CheckResult>(results, StringComparer.OrdinalIgnoreCase);
     }
 
+    /// <summary>只复检单个频道并把合并后的全量结果落盘（双击播放时调用）。</summary>
+    public async Task<CheckResult> CheckOneAndSaveAsync(
+        Channel channel,
+        int timeoutMs,
+        IReadOnlyDictionary<string, CheckResult> current,
+        CancellationToken cancellationToken = default)
+    {
+        var result = await CheckOneAsync(channel, timeoutMs, cancellationToken).ConfigureAwait(false);
+        var merged = new Dictionary<string, CheckResult>(current, StringComparer.OrdinalIgnoreCase)
+        {
+            [channel.Id] = result
+        };
+        await Task.Run(() => SaveResults(merged), CancellationToken.None).ConfigureAwait(false);
+        return result;
+    }
+
     public void SaveResults(IReadOnlyDictionary<string, CheckResult> results)
     {
         CacheStore.WriteJson(CheckFile, new CheckResultCache

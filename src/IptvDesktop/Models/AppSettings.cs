@@ -9,5 +9,7 @@ public sealed class AppSettings
     public string ThemeId { get; set; } = "light";
     /// <summary>自定义主题文件名（相对 themes\ 或绝对路径）；非空时优先于 ThemeId。</summary>
     public string? ThemeFile { get; set; }
+    /// <summary>是否已弹过首次测活引导（避免每次启动都提示）。</summary>
+    public bool FirstScanPrompted { get; set; }
     public DateTimeOffset UpdatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
 }

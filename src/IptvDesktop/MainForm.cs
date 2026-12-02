@@ -51,6 +51,7 @@ public partial class MainForm : Form, IMessageFilter
     private Padding _savedContent2Padding;
     private string _themeId = "light";
     private string? _themeFile;
+    private bool _firstScanPrompted;
 
     public MainForm()
     {
@@ -237,6 +238,7 @@ public partial class MainForm : Form, IMessageFilter
             _playerPanel.ShowStatus("播放器初始化失败：请确认 VLC 运行库随程序一起发布。");
         _themeId = settings?.ThemeId ?? Theme.Current.Id;
         _themeFile = settings?.ThemeFile;
+        _firstScanPrompted = settings?.FirstScanPrompted ?? false;
         if (settings is not null && _player.IsReady)
         {
             _player.Volume = Math.Clamp(settings.Volume, 0, 125);
@@ -261,6 +263,41 @@ public partial class MainForm : Form, IMessageFilter
         {
             await LoadCatalogAsync(forceRefresh: true);
         }
+
+        // 首启引导等窗口显示后再弹，避免阻塞 OnLoad 的缓存/播放器初始化。
+        BeginInvoke(ShowFirstRunCheckPrompt);
+    }
+
+    private void ShowFirstRunCheckPrompt()
+    {
+        if (_firstScanPrompted || _results.Count > 0 || IsDisposed)
+            return;
+
+        _firstScanPrompted = true;
+        MarkFirstScanPrompted();
+        var answer = MessageBox.Show(this,
+            "第一次使用本程序，建议先完整扫描一次频道在线状态。\n\n" +
+            "扫描结果会自动保存，下次启动直接显示；以后只在你双击某个频道、或再次点击绿色「开始检测」按钮时才更新状态。\n\n" +
+            "现在开始扫描吗？",
+            "IPTV 直播选台 · 首次使用", MessageBoxButtons.YesNo, MessageBoxIcon.Information,
+            MessageBoxDefaultButton.Button1);
+
+        if (answer == DialogResult.Yes)
+        {
+            _ = StartCheckAsync();
+        }
+        else
+        {
+            SetStatus("已跳过扫描：随时可点工具栏绿色的「开始检测」更新频道状态。");
+        }
+    }
+
+    /// <summary>只更新首次引导标记，保留其它设置原值。</summary>
+    private static void MarkFirstScanPrompted()
+    {
+        var settings = CacheStore.ReadJson<AppSettings>("settings.json") ?? new AppSettings();
+        settings.FirstScanPrompted = true;
+        CacheStore.WriteJson("settings.json", settings);
     }
 
     protected override void OnShown(EventArgs e)
@@ -306,17 +343,14 @@ public partial class MainForm : Form, IMessageFilter
             e.Handled = true;
             return;
         }
-        if (_isFullscreen && e.KeyCode == Keys.Escape)
-        {
-            ToggleFullscreen();
-            e.Handled = true;
-        }
-        else if (e.KeyCode == Keys.M && ActiveControl is not TextBoxBase && _player is { IsReady: true })
+        // 全屏快捷键（Esc/M/上下键/PgUp/PgDn）统一由 PreFilterMessage 处理：
+        // 全屏时 VLC 子窗口抢焦点，普通键盘事件不可靠；这里只保留常规窗口下的分支。
+        if (!_isFullscreen && e.KeyCode == Keys.M && ActiveControl is not TextBoxBase && _player is { IsReady: true })
         {
             ToggleMute();
             e.Handled = true;
         }
-        else if (e.KeyCode is Keys.Up or Keys.Down && (_isFullscreen || IsPlayerFocused()))
+        else if (!_isFullscreen && e.KeyCode is Keys.Up or Keys.Down && IsPlayerFocused())
         {
             AdjustVolume(e.KeyCode == Keys.Up ? 5 : -5);
             e.Handled = true;
@@ -366,7 +400,9 @@ public partial class MainForm : Form, IMessageFilter
             : (currentIndex + delta + _view.Count) % _view.Count;
         var channel = _view[next];
         PlayChannel(channel);
-        _grid.SelectChannel(channel);
+        // 全屏时列表处于折叠状态：定位列表既无意义，又可能设置 CurrentCell 抛异常/抢走视频焦点。
+        if (!_isFullscreen)
+            _grid.SelectChannel(channel);
         _playerPanel.ShowOsd($"频道 {next + 1}/{_view.Count}：{channel.Name}");
     }
 
@@ -430,6 +466,7 @@ public partial class MainForm : Form, IMessageFilter
                 Muted = _player.Mute,
                 ThemeId = _themeId,
                 ThemeFile = _themeFile,
+                FirstScanPrompted = _firstScanPrompted,
                 UpdatedAtUtc = DateTimeOffset.UtcNow
             });
         _checkCts?.Cancel();
@@ -639,6 +676,8 @@ public partial class MainForm : Form, IMessageFilter
         _logoCaching = true;
         _logoCts?.Dispose();
         _logoCts = new CancellationTokenSource();
+        // 刷新发布包种子索引（发布包升级/目录变更后仍可命中，不重复下载）。
+        LogoStore.RefreshSeedNames();
         // 存量缓存一次性迁移：旧版落盘的大原图洗成小图（有标记文件，只跑一次）。
         _ = Task.Run(() => LogoStore.NormalizeExistingCache());
         var progress = new Progress<(int Done, int Total)>(p =>
@@ -833,8 +872,47 @@ public partial class MainForm : Form, IMessageFilter
 
     private void PlayChannel(Channel channel) => _ = PlayChannelAsync(channel);
 
+    /// <summary>播放某台时只复检该台状态并落盘；其它台沿用上次扫描/复检的缓存结果。</summary>
+    private void RefreshChannelStatus(Channel channel)
+    {
+        if (!NetworkStatus.IsOnline || !_btnCheck.Enabled || IsDisposed)
+            return;
+
+        var timeoutMs = (int)_numericTimeout.Value * 1000;
+        var snapshot = _results;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var result = await _checker.CheckOneAndSaveAsync(channel, timeoutMs, snapshot).ConfigureAwait(false);
+                if (IsDisposed || !IsHandleCreated)
+                    return;
+                BeginInvoke(() =>
+                {
+                    if (IsDisposed)
+                        return;
+                    if (_results is IDictionary<string, CheckResult> dict)
+                        dict[channel.Id] = result;
+                    else
+                        _results = new Dictionary<string, CheckResult>(_results, StringComparer.OrdinalIgnoreCase)
+                        {
+                            [channel.Id] = result
+                        };
+                    _grid.InvalidateStatusColumns();
+                    if (_filterPanel.GetCriteria().StatusFilter != "全部")
+                        _ = ApplyFilterAsync();
+                });
+            }
+            catch
+            {
+                // 单台复检失败不影响播放。
+            }
+        });
+    }
+
     private async Task PlayChannelAsync(Channel channel)
     {
+        RefreshChannelStatus(channel);
         if (_player is null || !_player.IsReady)
         {
             _playerPanel.ShowStatus("播放器不可用，请检查 VLC 运行库。");

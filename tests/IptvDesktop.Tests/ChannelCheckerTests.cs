@@ -58,6 +58,31 @@ public class ChannelCheckerTests
     }
 
     [Fact]
+    public async Task CheckOneAndSaveAsync_UpdatesOnlyTargetAndPersists()
+    {
+        using var server = new MiniServer();
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        var checker = new ChannelChecker(http);
+        var channel = new Channel
+        {
+            Id = Guid.NewGuid().ToString("N"),
+            Url = $"http://127.0.0.1:{server.Port}/live.m3u8"
+        };
+        var otherId = Guid.NewGuid().ToString("N");
+        var current = new Dictionary<string, CheckResult>(StringComparer.OrdinalIgnoreCase)
+        {
+            [otherId] = new CheckResult { Status = CheckStatus.Online, HttpCode = 200 }
+        };
+
+        var result = await checker.CheckOneAndSaveAsync(channel, 3000, current);
+        var reloaded = new ChannelChecker(http).LoadCached().Results;
+
+        Assert.Equal(CheckStatus.Online, result.Status);
+        Assert.Equal(CheckStatus.Online, reloaded[channel.Id].Status);
+        Assert.Equal(CheckStatus.Online, reloaded[otherId].Status); // 其它台沿用已有缓存
+    }
+
+    [Fact]
     public async Task CheckAsync_MarksInvalidUrl()
     {
         using var http = new HttpClient();

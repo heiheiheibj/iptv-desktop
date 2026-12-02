@@ -47,6 +47,7 @@ public class LogoStoreTests
         Directory.CreateDirectory(seedDir);
         var seedPath = Path.Combine(seedDir, Path.GetFileName(cachePath));
         File.WriteAllBytes(seedPath, bytes);
+        LogoStore.RefreshSeedNames();
         try
         {
             // 种子命中即视为已存在（CacheAllAsync 据此跳过下载）。

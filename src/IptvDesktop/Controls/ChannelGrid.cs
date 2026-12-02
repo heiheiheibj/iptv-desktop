@@ -41,6 +41,14 @@ public sealed class ChannelGrid : DataGridView
 
     private ToolStripMenuItem? _favoriteMenu;
 
+    // 绘制期高频使用的字体与测量结果，统一缓存，避免每单元格查表/测量。
+    private readonly Font _fontHeader = Theme.Font(8.5f, FontStyle.Bold);
+    private readonly Font _fontCell = Theme.Font(9);
+    private readonly Font _fontName = Theme.Font(9.5f, FontStyle.Bold);
+    private readonly Font _fontStatus = Theme.Font(8, FontStyle.Bold);
+    private readonly Font _fontLatencyOnline = Theme.Font(9, FontStyle.Bold);
+    private static readonly ConcurrentDictionary<string, int> StatusPillWidths = new(StringComparer.OrdinalIgnoreCase);
+
     private string? _sortColumn;
     private bool _sortAscending = true;
     private int _hoveredRowIndex = -1;
@@ -66,14 +74,14 @@ public sealed class ChannelGrid : DataGridView
         BorderStyle = BorderStyle.None;
         CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal;
         ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None;
-        Font = Theme.Font(9);
+        Font = _fontCell;
         ForeColor = Theme.Text;
         EnableHeadersVisualStyles = false;
         ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
         ColumnHeadersHeight = 36;
         ColumnHeadersDefaultCellStyle.BackColor = Theme.SurfaceMuted;
         ColumnHeadersDefaultCellStyle.ForeColor = Theme.Muted;
-        ColumnHeadersDefaultCellStyle.Font = Theme.Font(8.5f, FontStyle.Bold);
+        ColumnHeadersDefaultCellStyle.Font = _fontHeader;
         ColumnHeadersDefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleLeft;
         ColumnHeadersDefaultCellStyle.Padding = new Padding(8, 0, 8, 0);
         DefaultCellStyle.SelectionBackColor = Theme.SelectionBg;
@@ -308,7 +316,7 @@ public sealed class ChannelGrid : DataGridView
 
             var headerText = Columns[e.ColumnIndex].HeaderText;
             var textRect = new Rectangle(e.CellBounds.X + 10, e.CellBounds.Y, Math.Max(0, e.CellBounds.Width - 26), e.CellBounds.Height);
-            TextRenderer.DrawText(e.Graphics, headerText, Theme.Font(8.5f, FontStyle.Bold), textRect, Theme.Muted,
+            TextRenderer.DrawText(e.Graphics, headerText, _fontHeader, textRect, Theme.Muted,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
 
             var colName = Columns[e.ColumnIndex].Name;
@@ -333,6 +341,9 @@ public sealed class ChannelGrid : DataGridView
         }
 
         var channel = _rows[e.RowIndex];
+        // 同一行只查一次检测结果/收藏状态，供 Status、Latency、Name 三列复用。
+        var rowResult = ResultProvider?.Invoke(channel);
+        var favorite = FavoriteProvider?.Invoke(channel) is true;
         var selected = (e.State & DataGridViewElementStates.Selected) != 0;
         var hovered = e.RowIndex == _hoveredRowIndex;
         var rowBg = selected ? Theme.SelectionBg : hovered ? Theme.SurfaceHover : Theme.Surface;
@@ -386,20 +397,18 @@ public sealed class ChannelGrid : DataGridView
         if (name == "Status")
         {
             e.Handled = true;
-            var result = ResultProvider?.Invoke(channel);
-            DrawStatusPill(e.Graphics, e.CellBounds, result);
+            DrawStatusPill(e.Graphics, e.CellBounds, rowResult);
             return;
         }
 
         if (name == "Latency")
         {
             e.Handled = true;
-            var result = ResultProvider?.Invoke(channel);
-            var (text, color) = result is { IsOnline: true, LatencyMs: > 0 }
-                ? ($"{result.LatencyMs} ms", result.LatencyMs < 250 ? Theme.OnlineText : result.LatencyMs <= 800 ? Theme.WarningText : Theme.ErrorText)
+            var (text, color) = rowResult is { IsOnline: true, LatencyMs: > 0 }
+                ? ($"{rowResult.LatencyMs} ms", rowResult.LatencyMs < 250 ? Theme.OnlineText : rowResult.LatencyMs <= 800 ? Theme.WarningText : Theme.ErrorText)
                 : ("-", Theme.SubtleText);
             var rect = new Rectangle(e.CellBounds.X + 8, e.CellBounds.Y, Math.Max(0, e.CellBounds.Width - 16), e.CellBounds.Height);
-            TextRenderer.DrawText(e.Graphics, text, Theme.Font(9, result is { IsOnline: true } ? FontStyle.Bold : FontStyle.Regular),
+            TextRenderer.DrawText(e.Graphics, text, rowResult is { IsOnline: true } ? _fontLatencyOnline : _fontCell,
                 rect, color, TextFormatFlags.VerticalCenter | TextFormatFlags.Left);
             return;
         }
@@ -408,7 +417,6 @@ public sealed class ChannelGrid : DataGridView
         {
             e.Handled = true;
             var rect = new Rectangle(e.CellBounds.X + 8, e.CellBounds.Y, Math.Max(0, e.CellBounds.Width - 14), e.CellBounds.Height);
-            var favorite = FavoriteProvider?.Invoke(channel) is true;
             if (favorite)
             {
                 AppAssets.DrawStar(e.Graphics,
@@ -416,7 +424,7 @@ public sealed class ChannelGrid : DataGridView
                 rect.X += 17;
                 rect.Width = Math.Max(0, rect.Width - 17);
             }
-            TextRenderer.DrawText(e.Graphics, channel.Name, Theme.Font(9.5f, FontStyle.Bold), rect, Theme.Text,
+            TextRenderer.DrawText(e.Graphics, channel.Name, _fontName, rect, Theme.Text,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
             return;
         }
@@ -425,11 +433,11 @@ public sealed class ChannelGrid : DataGridView
         e.Handled = true;
         var textValue = name == "Country" ? channel.CountryDisplay : channel.CategoryText;
         var cellRect = new Rectangle(e.CellBounds.X + 8, e.CellBounds.Y, Math.Max(0, e.CellBounds.Width - 14), e.CellBounds.Height);
-        TextRenderer.DrawText(e.Graphics, textValue, Theme.Font(9), cellRect, Theme.TextSecondary,
+        TextRenderer.DrawText(e.Graphics, textValue, _fontCell, cellRect, Theme.TextSecondary,
             TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
     }
 
-    private static void DrawStatusPill(Graphics g, Rectangle cellBounds, CheckResult? result)
+    private void DrawStatusPill(Graphics g, Rectangle cellBounds, CheckResult? result)
     {
         var (text, bgColor, fgColor) = result?.Status switch
         {
@@ -441,9 +449,8 @@ public sealed class ChannelGrid : DataGridView
             _ => ("未检测", Theme.NeutralBg, Theme.NeutralText)
         };
 
-        var font = Theme.Font(8, FontStyle.Bold);
-        var measured = TextRenderer.MeasureText(text, font);
-        var pillW = Math.Min(cellBounds.Width - 12, Math.Max(56, measured.Width + 22));
+        var measuredWidth = StatusPillWidths.GetOrAdd(text, t => TextRenderer.MeasureText(t, _fontStatus).Width);
+        var pillW = Math.Min(cellBounds.Width - 12, Math.Max(56, measuredWidth + 22));
         var pillH = 22;
         var pillRect = new Rectangle(
             cellBounds.X + 8,
@@ -461,7 +468,7 @@ public sealed class ChannelGrid : DataGridView
         g.FillEllipse(fg, pillRect.X + 8, pillRect.Y + (pillH - 6) / 2f, 6, 6);
 
         var textRect = new Rectangle(pillRect.X + 16, pillRect.Y, Math.Max(0, pillRect.Width - 20), pillH);
-        TextRenderer.DrawText(g, text, font, textRect, fgColor,
+        TextRenderer.DrawText(g, text, _fontStatus, textRect, fgColor,
             TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
     }
 

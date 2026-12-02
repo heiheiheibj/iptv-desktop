@@ -21,6 +21,8 @@ public static class LogoStore
     private static readonly string DirectoryPath = ResolveDirectory();
     /// <summary>发布包内置的台标种子目录（发布脚本从已有缓存拷贝），命中则不再下载。</summary>
     private static readonly string SeedDirectory = Path.Combine(AppContext.BaseDirectory, "logos-seed");
+    /// <summary>种子目录下的文件名集合：Exists 每次扫描上万 URL，改为内存查询避免重复文件 stat。</summary>
+    private static HashSet<string> _seedNames = LoadSeedNames();
     private static readonly HttpClient Client = new(new SocketsHttpHandler
     {
         PooledConnectionLifetime = TimeSpan.FromMinutes(5),
@@ -74,9 +76,26 @@ public static class LogoStore
 
     private static string SeedPathFor(string url) => Path.Combine(SeedDirectory, HashName(url));
 
+    /// <summary>重新扫描种子目录索引（发布包升级或目录中新增文件时调用）。</summary>
+    public static void RefreshSeedNames() => Volatile.Write(ref _seedNames, LoadSeedNames());
+
     /// <summary>仅判断台标是否已可用（用户缓存或发布包种子，均不做解码），可在 UI 线程安全调用。</summary>
     public static bool Exists(string url)
-        => File.Exists(PathFor(url)) || File.Exists(SeedPathFor(url));
+        => File.Exists(PathFor(url)) || Volatile.Read(ref _seedNames).Contains(HashName(url));
+
+    private static HashSet<string> LoadSeedNames()
+    {
+        try
+        {
+            return Directory.Exists(SeedDirectory)
+                ? Directory.GetFiles(SeedDirectory, "*.img").Select(p => Path.GetFileName(p)!).ToHashSet(StringComparer.OrdinalIgnoreCase)
+                : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
 
     public static Image? Load(string url)
     {
