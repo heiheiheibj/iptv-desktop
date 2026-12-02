@@ -639,6 +639,8 @@ public partial class MainForm : Form, IMessageFilter
         _logoCaching = true;
         _logoCts?.Dispose();
         _logoCts = new CancellationTokenSource();
+        // 存量缓存一次性迁移：旧版落盘的大原图洗成小图（有标记文件，只跑一次）。
+        _ = Task.Run(() => LogoStore.NormalizeExistingCache());
         var progress = new Progress<(int Done, int Total)>(p =>
             SetStatus($"后台缓存台标 {p.Done}/{p.Total}", isBackground: true));
 

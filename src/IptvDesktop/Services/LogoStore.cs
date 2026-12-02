@@ -14,6 +14,11 @@ public static class LogoStore
     private const string FailedFile = "logos-failed.json";
     private const int MaxLogoBytes = 2 * 1024 * 1024;
     private const int MaxLogoDimension = 2048;
+    /// <summary>磁盘缓存统一归一化的边长：界面只需 48px 缩略图，64px 留 HiDPI 余量。</summary>
+    private const int CacheThumbnailSize = 64;
+    /// <summary>存量迁移时跳过的小文件阈值（64px PNG 一般 ≤ 20KB）。</summary>
+    private const int SmallFileThreshold = 32 * 1024;
+    private const string NormalizedMarkerFile = "logos-normalized.marker";
     private static readonly TimeSpan FailedRetryTtl = TimeSpan.FromDays(7);
     private static readonly string DirectoryPath = ResolveDirectory();
     private static readonly HttpClient Client = new(new SocketsHttpHandler
@@ -89,6 +94,11 @@ public static class LogoStore
                 TryDelete(path);
                 return null;
             }
+            if (image.Width > CacheThumbnailSize || image.Height > CacheThumbnailSize)
+            {
+                // 老版本缓存的大图懒清理：顺手重写成归一化小图，缓存体积随使用逐渐瘦身。
+                RewriteShrunk(path, image);
+            }
             return new Bitmap(image);
         }
         catch
@@ -109,24 +119,142 @@ public static class LogoStore
 
     public static void Save(string url, byte[] bytes)
     {
-        if (!IsSupportedRasterHeader(bytes))
-            return;
         try
         {
-            // 落盘前先解码验证，拒收损坏或超大图，避免坏文件长期驻留缓存。
-            using var verifyStream = new MemoryStream(bytes);
-            using var verifyImage = Image.FromStream(verifyStream);
-            if (verifyImage.Width > MaxLogoDimension || verifyImage.Height > MaxLogoDimension)
+            // 落盘前解码验证并归一化：损坏图拒收，大图缩到 CacheThumbnailSize 的 PNG，
+            // 缓存里永远只存界面够用的小图（原图尺寸对缩略图绘制没有收益）。
+            var normalized = NormalizeForCache(bytes);
+            if (normalized is null)
                 return;
 
             var path = PathFor(url);
             var tmp = path + ".tmp";
-            File.WriteAllBytes(tmp, bytes);
+            File.WriteAllBytes(tmp, normalized);
             File.Move(tmp, path, overwrite: true);
         }
         catch
         {
             // 缓存写入失败不影响播放与浏览。
+        }
+    }
+
+    /// <summary>解码验证 + 归一化：返回应写入缓存的字节；无法解码返回 null。</summary>
+    private static byte[]? NormalizeForCache(byte[] bytes)
+    {
+        try
+        {
+            using var stream = new MemoryStream(bytes);
+            using var image = Image.FromStream(stream);
+            if (image.Width > CacheThumbnailSize || image.Height > CacheThumbnailSize)
+            {
+                using var shrunk = ResizeToThumbnail(image, CacheThumbnailSize);
+                using var outStream = new MemoryStream();
+                shrunk.Save(outStream, ImageFormat.Png);
+                return outStream.ToArray();
+            }
+            // 已经足够小，原样保存（保留透明度与原格式）。
+            return bytes;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>由已解码的原图直接编码归一化小图落盘（PNG 无损，≤64px 时为原尺寸副本）。</summary>
+    private static void WriteNormalized(string url, Image image)
+    {
+        try
+        {
+            using var thumb = ResizeToThumbnail(image, CacheThumbnailSize);
+            using var outStream = new MemoryStream();
+            thumb.Save(outStream, ImageFormat.Png);
+            var path = PathFor(url);
+            var tmp = path + ".tmp";
+            File.WriteAllBytes(tmp, outStream.ToArray());
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch
+        {
+            // 缓存写入失败不影响播放与浏览。
+        }
+    }
+
+    /// <summary>
+    /// 存量缓存一次性迁移：把旧版本落盘的原图洗成归一化小图（后台调用）。
+    /// 用标记文件保证整个生命周期只跑一次；超过小文件阈值的才解码缩放。
+    /// </summary>
+    public static void NormalizeExistingCache()
+    {
+        try
+        {
+            var marker = CacheStore.PathFor(NormalizedMarkerFile);
+            if (File.Exists(marker))
+                return;
+            if (!Directory.Exists(DirectoryPath))
+            {
+                TryWriteMarker(marker);
+                return;
+            }
+
+            var files = Directory.GetFiles(DirectoryPath, "*.img");
+            Parallel.ForEach(files, new ParallelOptions { MaxDegreeOfParallelism = 4 }, path =>
+            {
+                try
+                {
+                    if (new FileInfo(path).Length <= SmallFileThreshold)
+                        return;
+                    var bytes = File.ReadAllBytes(path);
+                    if (!IsSupportedRasterHeader(bytes))
+                    {
+                        TryDelete(path);
+                        return;
+                    }
+                    using var stream = new MemoryStream(bytes);
+                    using var image = Image.FromStream(stream);
+                    if (image.Width <= CacheThumbnailSize && image.Height <= CacheThumbnailSize)
+                        return;
+                    using var shrunk = ResizeToThumbnail(image, CacheThumbnailSize);
+                    using var outStream = new MemoryStream();
+                    shrunk.Save(outStream, ImageFormat.Png);
+                    var tmp = path + ".tmp";
+                    File.WriteAllBytes(tmp, outStream.ToArray());
+                    File.Move(tmp, path, overwrite: true);
+                }
+                catch
+                {
+                    // 单个文件失败跳过，不阻塞整体迁移。
+                }
+            });
+
+            TryWriteMarker(marker);
+        }
+        catch
+        {
+            // 迁移失败不影响功能，下次启动重试。
+        }
+    }
+
+    private static void TryWriteMarker(string path)
+    {
+        try { File.WriteAllText(path, DateTimeOffset.UtcNow.ToString("O")); } catch { }
+    }
+
+    /// <summary>把缓存文件重写为归一化小图（旧大图的懒清理）。</summary>
+    private static void RewriteShrunk(string path, Image image)
+    {
+        try
+        {
+            using var shrunk = ResizeToThumbnail(image, CacheThumbnailSize);
+            using var outStream = new MemoryStream();
+            shrunk.Save(outStream, ImageFormat.Png);
+            var tmp = path + ".tmp";
+            File.WriteAllBytes(tmp, outStream.ToArray());
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch
+        {
+            // 重写失败不影响本次使用。
         }
     }
 
@@ -145,9 +273,14 @@ public static class LogoStore
             var bytes = await DownloadBytesLimitedAsync(url, cancellationToken).ConfigureAwait(false);
             if (bytes is null || !IsSupportedRasterHeader(bytes))
                 return null;
-            Save(url, bytes);
+
+            // 只解码一次原图：小图编码落盘 + 返回界面所需缩略图，均从这份解码结果派生。
             using var stream = new MemoryStream(bytes);
             using var image = Image.FromStream(stream);
+            if (image.Width > MaxLogoDimension || image.Height > MaxLogoDimension)
+                return null;
+
+            WriteNormalized(url, image);
             return maxSize > 0 ? ResizeToThumbnail(image, maxSize) : new Bitmap(image);
         }
         catch
@@ -209,9 +342,14 @@ public static class LogoStore
                         var bytes = await DownloadBytesLimitedAsync(url, ct).ConfigureAwait(false);
                         if (bytes is not null && IsSupportedRasterHeader(bytes))
                         {
-                            Save(url, bytes);
-                            Interlocked.Increment(ref saved);
-                            attempted[url] = 1;
+                            using var stream = new MemoryStream(bytes);
+                            using var image = Image.FromStream(stream);
+                            if (image.Width <= MaxLogoDimension && image.Height <= MaxLogoDimension)
+                            {
+                                WriteNormalized(url, image);
+                                Interlocked.Increment(ref saved);
+                                attempted[url] = 1;
+                            }
                         }
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested)
