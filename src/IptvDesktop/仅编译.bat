@@ -1,0 +1,1 @@
+dotnet build iptv.sln -c Release

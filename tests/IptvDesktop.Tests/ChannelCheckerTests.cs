@@ -1,0 +1,135 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using IptvDesktop.Models;
+using IptvDesktop.Services;
+
+namespace IptvDesktop.Tests;
+
+public class ChannelCheckerTests
+{
+    [Fact]
+    public async Task CheckAsync_SendsHeadersAndMarksOnline()
+    {
+        using var server = new MiniServer();
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        var checker = new ChannelChecker(http);
+        var channel = new Channel
+        {
+            Id = "local",
+            Name = "Local",
+            Url = $"http://127.0.0.1:{server.Port}/live.m3u8",
+            Headers = new Dictionary<string, string>
+            {
+                ["User-Agent"] = "IPTV-TEST",
+                ["Referer"] = "http://example.test/"
+            }
+        };
+
+        var results = await checker.CheckAsync(new[] { channel }, 4, 3000);
+
+        Assert.Equal(CheckStatus.Online, results["local"].Status);
+        Assert.NotNull(results["local"].HttpCode);
+        Assert.Contains(server.Requests, r => r.Contains("User-Agent: IPTV-TEST", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(server.Requests, r => r.Contains("Referer: http://example.test/", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task CheckAsync_PersistsResultsForNextSession()
+    {
+        using var server = new MiniServer();
+        var channel = new Channel
+        {
+            Id = "persist_test",
+            Url = $"http://127.0.0.1:{server.Port}/live.m3u8"
+        };
+
+        using (var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) })
+        {
+            await new ChannelChecker(http).CheckAsync(new[] { channel }, 2, 3000);
+        }
+
+        using var http2 = new HttpClient();
+        var reloaded = new ChannelChecker(http2).LoadCached().Results;
+        Assert.True(reloaded.TryGetValue("persist_test", out var result));
+        Assert.Equal(CheckStatus.Online, result!.Status);
+        Assert.True(result.LatencyMs >= 0);
+    }
+
+    [Fact]
+    public async Task CheckAsync_MarksInvalidUrl()
+    {
+        using var http = new HttpClient();
+        var checker = new ChannelChecker(http);
+        var channel = new Channel { Id = "bad", Url = "ftp://example.test/live" };
+
+        var results = await checker.CheckAsync(new[] { channel }, 2, 1000);
+
+        Assert.Equal(CheckStatus.InvalidUrl, results["bad"].Status);
+    }
+
+    private sealed class MiniServer : IDisposable
+    {
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly CancellationTokenSource _cts = new();
+
+        public ConcurrentBag<string> Requests { get; } = new();
+
+        public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
+
+        public MiniServer()
+        {
+            _listener.Start();
+            _ = RunAsync();
+        }
+
+        public void Dispose()
+        {
+            _cts.Cancel();
+            _listener.Stop();
+        }
+
+        private async Task RunAsync()
+        {
+            try
+            {
+                while (!_cts.IsCancellationRequested)
+                {
+                    var client = await _listener.AcceptTcpClientAsync(_cts.Token);
+                    _ = HandleAsync(client);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        private async Task HandleAsync(TcpClient client)
+        {
+            try
+            {
+                using (client)
+                {
+                    var stream = client.GetStream();
+                    using var reader = new StreamReader(stream, Encoding.ASCII, false, 1024, leaveOpen: true);
+                    var lines = new List<string>();
+                    while (await reader.ReadLineAsync() is { Length: > 0 } line)
+                        lines.Add(line);
+                    Requests.Add(string.Join("\r\n", lines));
+
+                    var response = Encoding.ASCII.GetBytes(
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    await stream.WriteAsync(response);
+                }
+            }
+            catch
+            {
+                // 测试服务器忽略连接中断。
+            }
+        }
+    }
+}

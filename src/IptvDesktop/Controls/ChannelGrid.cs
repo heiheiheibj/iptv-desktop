@@ -1,0 +1,567 @@
+using System.Collections.Concurrent;
+using System.Drawing.Drawing2D;
+using IptvDesktop.Models;
+using IptvDesktop.Services;
+using IptvDesktop.UI;
+
+namespace IptvDesktop.Controls;
+
+public sealed class ChannelGrid : DataGridView
+{
+    private const int MaxCachedLogos = 500;
+
+    private readonly Dictionary<string, Image?> _logos = new(StringComparer.OrdinalIgnoreCase);
+    private readonly LinkedList<string> _logoLru = new();
+    private readonly ConcurrentDictionary<string, Lazy<Task<Image?>>> _pending = new(StringComparer.OrdinalIgnoreCase);
+    private readonly System.Windows.Forms.Timer _logoInvalidateTimer = new() { Interval = 60 };
+    private readonly List<Channel> _rows = new();
+    private readonly ContextMenuStrip _menu = new();
+
+    private readonly Panel _emptyState = new();
+    private readonly Label _emptyTitle = new();
+    private readonly Label _emptyHint = new();
+    private readonly Button _emptyAction = new();
+
+    public sealed record GridSortRequest(string Column, bool Ascending);
+
+    public event EventHandler<Channel>? ChannelActivated;
+    public event EventHandler<GridSortRequest>? SortRequested;
+    public event EventHandler? ShowAllRequested;
+
+    protected override bool ShowFocusCues => false;
+
+    public Func<Channel, CheckResult?>? ResultProvider { get; set; }
+
+    private string? _sortColumn;
+    private bool _sortAscending = true;
+    private int _hoveredRowIndex = -1;
+    private bool _logoInvalidateDirty;
+
+    public ChannelGrid()
+    {
+        DoubleBuffered = true;
+        Dock = DockStyle.Fill;
+        VirtualMode = true;
+        AllowUserToAddRows = false;
+        AllowUserToDeleteRows = false;
+        AllowUserToResizeRows = false;
+        ReadOnly = true;
+        RowHeadersVisible = false;
+        SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+        MultiSelect = false;
+        AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.None;
+        RowTemplate.Height = 46;
+        BackgroundColor = Theme.Surface;
+        GridColor = Theme.Border;
+        BorderStyle = BorderStyle.None;
+        CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal;
+        ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None;
+        Font = Theme.Font(9);
+        ForeColor = Theme.Text;
+        EnableHeadersVisualStyles = false;
+        ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
+        ColumnHeadersHeight = 36;
+        ColumnHeadersDefaultCellStyle.BackColor = Theme.SurfaceMuted;
+        ColumnHeadersDefaultCellStyle.ForeColor = Theme.Muted;
+        ColumnHeadersDefaultCellStyle.Font = Theme.Font(8.5f, FontStyle.Bold);
+        ColumnHeadersDefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleLeft;
+        ColumnHeadersDefaultCellStyle.Padding = new Padding(8, 0, 8, 0);
+        DefaultCellStyle.SelectionBackColor = Theme.SelectionBg;
+        DefaultCellStyle.SelectionForeColor = Theme.Text;
+        DefaultCellStyle.Padding = new Padding(6, 0, 6, 0);
+
+        Columns.Add(new DataGridViewImageColumn
+        {
+            Name = "Logo", HeaderText = string.Empty, Width = 54,
+            ImageLayout = DataGridViewImageCellLayout.Zoom,
+            Resizable = DataGridViewTriState.False,
+            DefaultCellStyle = { NullValue = null }
+        });
+        Columns.Add(new DataGridViewTextBoxColumn { Name = "Name", HeaderText = "频道名称", Width = 250, AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, FillWeight = 34 });
+        Columns.Add(new DataGridViewTextBoxColumn { Name = "Country", HeaderText = "国家 / 地区", Width = 140, AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, FillWeight = 20 });
+        Columns.Add(new DataGridViewTextBoxColumn { Name = "Category", HeaderText = "分类", Width = 180, AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, FillWeight = 24 });
+        Columns.Add(new DataGridViewTextBoxColumn { Name = "Status", HeaderText = "状态", Width = 110, MinimumWidth = 96 });
+        Columns.Add(new DataGridViewTextBoxColumn { Name = "Latency", HeaderText = "延迟", Width = 92, MinimumWidth = 80 });
+
+        _menu.Items.Add("立即播放", null, (_, _) =>
+        {
+            if (CurrentChannel() is { } ch)
+                ChannelActivated?.Invoke(this, ch);
+        });
+        _menu.Items.Add(new ToolStripSeparator());
+        _menu.Items.Add("复制播放地址", null, (_, _) => CopyCurrent("url"));
+        _menu.Items.Add("复制频道名称", null, (_, _) => CopyCurrent("name"));
+        _menu.Items.Add("用浏览器打开", null, (_, _) => OpenCurrentInBrowser());
+        ContextMenuStrip = _menu;
+
+        _logoInvalidateTimer.Tick += (_, _) =>
+        {
+            _logoInvalidateTimer.Stop();
+            if (_logoInvalidateDirty && !IsDisposed && IsHandleCreated && Columns["Logo"] is { } col)
+            {
+                _logoInvalidateDirty = false;
+                InvalidateColumn(col.Index);
+            }
+        };
+
+        BuildEmptyState();
+    }
+
+    public void SetRows(IReadOnlyList<Channel> rows, string? emptyTitle = null, string? emptyHint = null, bool showResetAction = false)
+    {
+        _rows.Clear();
+        _rows.AddRange(rows);
+        _hoveredRowIndex = -1;
+        RowCount = _rows.Count;
+
+        if (_rows.Count == 0)
+        {
+            _emptyTitle.Text = emptyTitle ?? "没有符合当前筛选条件的频道";
+            _emptyHint.Text = emptyHint ?? "可尝试清空搜索词、调整国家/分类筛选，或切换为「全部」状态查看。";
+            _emptyAction.Visible = showResetAction;
+            _emptyState.Visible = true;
+            _emptyState.BringToFront();
+        }
+        else
+        {
+            _emptyState.Visible = false;
+        }
+
+        Invalidate();
+    }
+
+    /// <summary>只重绘状态/延迟两列（UI 线程调用），避免整网格重绘。</summary>
+    public void InvalidateStatusColumns()
+    {
+        if (IsDisposed || !IsHandleCreated)
+            return;
+        foreach (var name in new[] { "Status", "Latency" })
+        {
+            if (Columns[name] is { } column)
+                InvalidateColumn(column.Index);
+        }
+    }
+
+    public Channel? CurrentChannel()
+    {
+        var index = CurrentRow?.Index ?? -1;
+        return index >= 0 && index < _rows.Count ? _rows[index] : null;
+    }
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        CenterEmptyState();
+    }
+
+    protected override void OnCellMouseEnter(DataGridViewCellEventArgs e)
+    {
+        base.OnCellMouseEnter(e);
+        if (e.RowIndex != _hoveredRowIndex)
+            UpdateHoveredRow(e.RowIndex);
+    }
+
+    protected override void OnCellMouseLeave(DataGridViewCellEventArgs e)
+    {
+        base.OnCellMouseLeave(e);
+        if (e.RowIndex == _hoveredRowIndex)
+            UpdateHoveredRow(-1);
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        base.OnMouseLeave(e);
+        UpdateHoveredRow(-1);
+    }
+
+    private void UpdateHoveredRow(int newIndex)
+    {
+        var oldIndex = _hoveredRowIndex;
+        _hoveredRowIndex = newIndex;
+        if (oldIndex >= 0 && oldIndex < RowCount)
+            InvalidateRow(oldIndex);
+        if (newIndex >= 0 && newIndex < RowCount)
+            InvalidateRow(newIndex);
+    }
+
+    protected override void OnCellValueNeeded(DataGridViewCellValueEventArgs e)
+    {
+        if (e.RowIndex >= 0 && e.RowIndex < _rows.Count)
+        {
+            var channel = _rows[e.RowIndex];
+            var colName = Columns[e.ColumnIndex].Name;
+            e.Value = colName switch
+            {
+                "Logo" => null,
+                "Name" => channel.Name,
+                "Country" => channel.CountryDisplay,
+                "Category" => channel.CategoryText,
+                "Status" => ResultProvider?.Invoke(channel)?.StatusText ?? "未检测",
+                "Latency" => ResultProvider?.Invoke(channel) is { LatencyMs: > 0 } r ? $"{r.LatencyMs} ms" : "-",
+                _ => null
+            };
+        }
+        base.OnCellValueNeeded(e);
+    }
+
+    protected override void OnCellPainting(DataGridViewCellPaintingEventArgs e)
+    {
+        // Header painting: crisp flat surface + bottom border + sort chevron
+        if (e.RowIndex == -1 && e.ColumnIndex >= 0 && e.Graphics is not null)
+        {
+            e.Handled = true;
+            using (var bg = new SolidBrush(Theme.SurfaceMuted))
+                e.Graphics.FillRectangle(bg, e.CellBounds);
+            using (var border = new Pen(Theme.Border, 1f))
+                e.Graphics.DrawLine(border, e.CellBounds.Left, e.CellBounds.Bottom - 1, e.CellBounds.Right, e.CellBounds.Bottom - 1);
+
+            var headerText = Columns[e.ColumnIndex].HeaderText;
+            var textRect = new Rectangle(e.CellBounds.X + 10, e.CellBounds.Y, Math.Max(0, e.CellBounds.Width - 26), e.CellBounds.Height);
+            TextRenderer.DrawText(e.Graphics, headerText, Theme.Font(8.5f, FontStyle.Bold), textRect, Theme.Muted,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
+
+            var colName = Columns[e.ColumnIndex].Name;
+            if (_sortColumn == colName)
+            {
+                var cx = e.CellBounds.Right - 14f;
+                var cy = e.CellBounds.Top + e.CellBounds.Height / 2f;
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                using var pen = new Pen(Theme.Primary, 1.6f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+                if (_sortAscending)
+                    e.Graphics.DrawLines(pen, new[] { new PointF(cx - 4, cy + 2), new PointF(cx, cy - 2), new PointF(cx + 4, cy + 2) });
+                else
+                    e.Graphics.DrawLines(pen, new[] { new PointF(cx - 4, cy - 2), new PointF(cx, cy + 2), new PointF(cx + 4, cy - 2) });
+            }
+            return;
+        }
+
+        if (e.RowIndex < 0 || e.RowIndex >= _rows.Count || e.ColumnIndex < 0 || e.Graphics is null)
+        {
+            base.OnCellPainting(e);
+            return;
+        }
+
+        var channel = _rows[e.RowIndex];
+        var selected = (e.State & DataGridViewElementStates.Selected) != 0;
+        var hovered = e.RowIndex == _hoveredRowIndex;
+        var rowBg = selected ? Theme.SelectionBg : hovered ? Theme.SurfaceHover : Theme.Surface;
+
+        using (var bgBrush = new SolidBrush(rowBg))
+            e.Graphics.FillRectangle(bgBrush, e.CellBounds);
+
+        // Bottom 1px row divider
+        using (var divider = new Pen(Theme.Border, 1f))
+            e.Graphics.DrawLine(divider, e.CellBounds.Left, e.CellBounds.Bottom - 1, e.CellBounds.Right, e.CellBounds.Bottom - 1);
+
+        // Left selection accent bar on first column
+        if (selected && e.ColumnIndex == 0)
+        {
+            using var accent = new SolidBrush(Theme.Primary);
+            e.Graphics.FillRectangle(accent, e.CellBounds.Left, e.CellBounds.Top + 6, 3, e.CellBounds.Height - 12);
+        }
+
+        var name = Columns[e.ColumnIndex].Name;
+        if (name == "Logo")
+        {
+            e.Handled = true;
+            var box = new Rectangle(
+                e.CellBounds.X + (e.CellBounds.Width - 32) / 2,
+                e.CellBounds.Y + (e.CellBounds.Height - 32) / 2,
+                32, 32);
+            var img = GetLogo(channel);
+            if (img is not null)
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                using var path = Theme.RoundedRect(box, 7);
+                using var frameBg = new SolidBrush(Theme.SurfaceMuted);
+                using var frameBorder = new Pen(Theme.Border, 1f);
+                e.Graphics.FillPath(frameBg, path);
+                e.Graphics.DrawPath(frameBorder, path);
+
+                var scale = Math.Min(26f / img.Width, 26f / img.Height);
+                var dw = Math.Max(1, (int)Math.Round(img.Width * scale));
+                var dh = Math.Max(1, (int)Math.Round(img.Height * scale));
+                var dest = new Rectangle(box.X + (box.Width - dw) / 2, box.Y + (box.Height - dh) / 2, dw, dh);
+                e.Graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                e.Graphics.DrawImage(img, dest);
+            }
+            else
+            {
+                AppAssets.DrawChannelMonogram(e.Graphics, box, channel.Name);
+            }
+            return;
+        }
+
+        if (name == "Status")
+        {
+            e.Handled = true;
+            var result = ResultProvider?.Invoke(channel);
+            DrawStatusPill(e.Graphics, e.CellBounds, result);
+            return;
+        }
+
+        if (name == "Latency")
+        {
+            e.Handled = true;
+            var result = ResultProvider?.Invoke(channel);
+            var (text, color) = result is { IsOnline: true, LatencyMs: > 0 }
+                ? ($"{result.LatencyMs} ms", result.LatencyMs < 250 ? Theme.OnlineText : result.LatencyMs <= 800 ? Theme.WarningText : Theme.ErrorText)
+                : ("-", Theme.SubtleText);
+            var rect = new Rectangle(e.CellBounds.X + 8, e.CellBounds.Y, Math.Max(0, e.CellBounds.Width - 16), e.CellBounds.Height);
+            TextRenderer.DrawText(e.Graphics, text, Theme.Font(9, result is { IsOnline: true } ? FontStyle.Bold : FontStyle.Regular),
+                rect, color, TextFormatFlags.VerticalCenter | TextFormatFlags.Left);
+            return;
+        }
+
+        if (name == "Name")
+        {
+            e.Handled = true;
+            var rect = new Rectangle(e.CellBounds.X + 8, e.CellBounds.Y, Math.Max(0, e.CellBounds.Width - 14), e.CellBounds.Height);
+            TextRenderer.DrawText(e.Graphics, channel.Name, Theme.Font(9.5f, FontStyle.Bold), rect, Theme.Text,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
+            return;
+        }
+
+        // Country & Category
+        e.Handled = true;
+        var textValue = name == "Country" ? channel.CountryDisplay : channel.CategoryText;
+        var cellRect = new Rectangle(e.CellBounds.X + 8, e.CellBounds.Y, Math.Max(0, e.CellBounds.Width - 14), e.CellBounds.Height);
+        TextRenderer.DrawText(e.Graphics, textValue, Theme.Font(9), cellRect, Theme.TextSecondary,
+            TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
+    }
+
+    private static void DrawStatusPill(Graphics g, Rectangle cellBounds, CheckResult? result)
+    {
+        var (text, bgColor, fgColor) = result?.Status switch
+        {
+            CheckStatus.Online => ("在线", Theme.OnlineBg, Theme.OnlineText),
+            CheckStatus.Timeout => ("超时", Theme.WarningBg, Theme.WarningText),
+            CheckStatus.HttpError => ($"HTTP {result.HttpCode}", Theme.ErrorBg, Theme.ErrorText),
+            CheckStatus.NetworkError => ("网络错误", Theme.ErrorBg, Theme.ErrorText),
+            CheckStatus.InvalidUrl => ("地址无效", Theme.ErrorBg, Theme.ErrorText),
+            _ => ("未检测", Theme.NeutralBg, Theme.NeutralText)
+        };
+
+        var font = Theme.Font(8, FontStyle.Bold);
+        var measured = TextRenderer.MeasureText(text, font);
+        var pillW = Math.Min(cellBounds.Width - 12, Math.Max(56, measured.Width + 22));
+        var pillH = 22;
+        var pillRect = new Rectangle(
+            cellBounds.X + 8,
+            cellBounds.Y + (cellBounds.Height - pillH) / 2,
+            pillW,
+            pillH);
+
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using var path = Theme.RoundedRect(pillRect, 11);
+        using var bg = new SolidBrush(bgColor);
+        using var fg = new SolidBrush(fgColor);
+        g.FillPath(bg, path);
+
+        // Status dot
+        g.FillEllipse(fg, pillRect.X + 8, pillRect.Y + (pillH - 6) / 2f, 6, 6);
+
+        var textRect = new Rectangle(pillRect.X + 16, pillRect.Y, Math.Max(0, pillRect.Width - 20), pillH);
+        TextRenderer.DrawText(g, text, font, textRect, fgColor,
+            TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
+    }
+
+    protected override void OnCellDoubleClick(DataGridViewCellEventArgs e)
+    {
+        base.OnCellDoubleClick(e);
+        if (e.RowIndex >= 0 && e.RowIndex < _rows.Count)
+            ChannelActivated?.Invoke(this, _rows[e.RowIndex]);
+    }
+
+    protected override void OnColumnHeaderMouseClick(DataGridViewCellMouseEventArgs e)
+    {
+        base.OnColumnHeaderMouseClick(e);
+        if (e.ColumnIndex < 0 || e.ColumnIndex >= Columns.Count)
+            return;
+        var name = Columns[e.ColumnIndex].Name;
+        if (name == "Logo")
+            return;
+        if (_sortColumn == name)
+            _sortAscending = !_sortAscending;
+        else
+        {
+            _sortColumn = name;
+            _sortAscending = true;
+        }
+        InvalidateColumn(e.ColumnIndex);
+        SortRequested?.Invoke(this, new GridSortRequest(_sortColumn, _sortAscending));
+    }
+
+    private Image? GetLogo(Channel channel)
+    {
+        var url = channel.Logo;
+        if (string.IsNullOrWhiteSpace(url))
+            return null;
+
+        lock (_logos)
+        {
+            if (_logos.TryGetValue(url, out var image))
+                return image;
+        }
+
+        var lazy = _pending.GetOrAdd(url, key => new Lazy<Task<Image?>>(
+            () => LoadLogoAsync(key),
+            LazyThreadSafetyMode.ExecutionAndPublication));
+
+        _ = lazy.Value.ContinueWith(task =>
+        {
+            var loaded = task.Status == TaskStatus.RanToCompletion ? task.Result : null;
+            _pending.TryRemove(url, out _);
+            if (IsDisposed || !IsHandleCreated)
+            {
+                loaded?.Dispose();
+                return;
+            }
+            BeginInvoke(() =>
+            {
+                CacheLogoOnUiThread(url, loaded);
+                ScheduleLogoInvalidate();
+            });
+        }, TaskScheduler.Default);
+
+        return null;
+    }
+
+    private void CacheLogoOnUiThread(string url, Image? image)
+    {
+        lock (_logos)
+        {
+            if (_logos.ContainsKey(url))
+            {
+                image?.Dispose();
+                return;
+            }
+            if (_logoLru.Count >= MaxCachedLogos && _logoLru.First is { } oldest)
+            {
+                _logoLru.RemoveFirst();
+                if (_logos.Remove(oldest.Value, out var evicted))
+                    evicted?.Dispose();
+            }
+            _logos[url] = image;
+            _logoLru.AddLast(url);
+        }
+    }
+
+    private void ScheduleLogoInvalidate()
+    {
+        _logoInvalidateDirty = true;
+        if (!_logoInvalidateTimer.Enabled)
+            _logoInvalidateTimer.Start();
+    }
+
+    private static async Task<Image?> LoadLogoAsync(string url)
+    {
+        var cached = await Task.Run(() => LogoStore.LoadThumbnail(url, 48)).ConfigureAwait(false);
+        return cached ?? await LogoStore.DownloadThumbnailAsync(url, 48).ConfigureAwait(false);
+    }
+
+    private void BuildEmptyState()
+    {
+        _emptyState.Size = new Size(380, 210);
+        _emptyState.BackColor = Theme.Surface;
+        _emptyState.Visible = false;
+        Theme.EnableDoubleBuffering(_emptyState);
+
+        var iconPanel = new Panel
+        {
+            Size = new Size(56, 56),
+            Location = new Point(162, 12),
+            BackColor = Theme.Surface
+        };
+        iconPanel.Paint += (_, e) =>
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using var path = Theme.RoundedRect(new Rectangle(0, 0, 55, 55), 14);
+            using var bg = new SolidBrush(Theme.PrimarySoft);
+            e.Graphics.FillPath(bg, path);
+            AppAssets.DrawIcon(e.Graphics, VectorIconKind.Tv, new RectangleF(13, 13, 30, 30), Theme.Primary, 1.8f);
+        };
+
+        _emptyTitle.Location = new Point(16, 78);
+        _emptyTitle.Size = new Size(348, 26);
+        _emptyTitle.TextAlign = ContentAlignment.MiddleCenter;
+        _emptyTitle.Font = Theme.Font(10.5f, FontStyle.Bold);
+        _emptyTitle.ForeColor = Theme.Text;
+
+        _emptyHint.Location = new Point(16, 106);
+        _emptyHint.Size = new Size(348, 42);
+        _emptyHint.TextAlign = ContentAlignment.TopCenter;
+        _emptyHint.Font = Theme.Font(9);
+        _emptyHint.ForeColor = Theme.Muted;
+
+        _emptyAction.Text = "显示全部频道";
+        _emptyAction.Size = new Size(136, 34);
+        _emptyAction.Location = new Point(122, 156);
+        _emptyAction.FlatStyle = FlatStyle.Flat;
+        _emptyAction.BackColor = Theme.Primary;
+        _emptyAction.ForeColor = Color.White;
+        _emptyAction.Font = Theme.Font(9, FontStyle.Bold);
+        _emptyAction.Cursor = Cursors.Hand;
+        _emptyAction.FlatAppearance.BorderSize = 0;
+        _emptyAction.FlatAppearance.MouseOverBackColor = Theme.PrimaryHover;
+        _emptyAction.Click += (_, _) => ShowAllRequested?.Invoke(this, EventArgs.Empty);
+
+        _emptyState.Controls.Add(iconPanel);
+        _emptyState.Controls.Add(_emptyTitle);
+        _emptyState.Controls.Add(_emptyHint);
+        _emptyState.Controls.Add(_emptyAction);
+        Controls.Add(_emptyState);
+    }
+
+    private void CenterEmptyState()
+    {
+        if (_emptyState.IsDisposed)
+            return;
+        _emptyState.Location = new Point(
+            Math.Max(0, (Width - _emptyState.Width) / 2),
+            Math.Max(ColumnHeadersHeight + 8, (Height - _emptyState.Height) / 2));
+    }
+
+    private void CopyCurrent(string kind)
+    {
+        var channel = CurrentChannel();
+        if (channel is null)
+            return;
+        var text = kind == "url" ? channel.Url : channel.Name;
+        Clipboard.SetText(text);
+    }
+
+    private void OpenCurrentInBrowser()
+    {
+        var channel = CurrentChannel();
+        if (channel is null || string.IsNullOrWhiteSpace(channel.Url))
+            return;
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(channel.Url)
+            {
+                UseShellExecute = true
+            });
+        }
+        catch
+        {
+            // 浏览器不可用时忽略。
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _logoInvalidateTimer.Dispose();
+            lock (_logos)
+            {
+                foreach (var img in _logos.Values)
+                    img?.Dispose();
+                _logos.Clear();
+                _logoLru.Clear();
+            }
+        }
+        base.Dispose(disposing);
+    }
+}

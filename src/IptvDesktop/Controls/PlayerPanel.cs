@@ -1,0 +1,411 @@
+using System.Drawing.Drawing2D;
+using LibVLCSharp.WinForms;
+using IptvDesktop.Models;
+using IptvDesktop.Services;
+using IptvDesktop.UI;
+
+namespace IptvDesktop.Controls;
+
+public sealed class PlayerPanel : UserControl
+{
+    private readonly Panel _stage = new();
+    private readonly Panel _idleStage = new();
+    private readonly Panel _overlay = new();
+    private readonly Panel _controlBar = new();
+    private readonly Label _status = new();
+    private readonly Label _nowPlaying = new();
+    private readonly Label _volumeLabel = new();
+    private readonly Label _osd = new();
+    private readonly System.Windows.Forms.Timer _osdTimer = new();
+    private readonly Button _btnStop = new();
+    private readonly Button _btnFullscreen = new();
+    private readonly Button _btnMute = new();
+    private readonly VolumeSlider _volume = new();
+
+    private bool _isPlaying;
+    private bool _isMuted;
+
+    public event EventHandler? FullscreenRequested;
+    public event EventHandler? StopRequested;
+
+    public PlayerService? Player { get; set; }
+
+    public VideoView View { get; }
+
+    public PlayerPanel()
+    {
+        Theme.EnableDoubleBuffering(this);
+        Dock = DockStyle.Fill;
+        BackColor = Theme.Player;
+        Padding = new Padding(0);
+
+        _stage.Dock = DockStyle.Fill;
+        _stage.BackColor = Theme.Player;
+        Theme.EnableDoubleBuffering(_stage);
+
+        View = new VideoView
+        {
+            Dock = DockStyle.Fill,
+            BackColor = Theme.Player
+        };
+        View.DoubleClick += (_, _) => FullscreenRequested?.Invoke(this, EventArgs.Empty);
+        _stage.Controls.Add(View);
+
+        _idleStage.Dock = DockStyle.Fill;
+        _idleStage.BackColor = Theme.Player;
+        Theme.EnableDoubleBuffering(_idleStage);
+        _idleStage.Paint += (_, e) => AppAssets.DrawIdlePlayerStage(e.Graphics, _idleStage.ClientRectangle);
+        _idleStage.Resize += (_, _) => _idleStage.Invalidate();
+        _idleStage.DoubleClick += (_, _) => FullscreenRequested?.Invoke(this, EventArgs.Empty);
+        _stage.Controls.Add(_idleStage);
+        _idleStage.BringToFront();
+
+        _overlay.Dock = DockStyle.Fill;
+        _overlay.BackColor = Color.FromArgb(205, 10, 15, 28);
+        _overlay.Visible = false;
+        _status.Dock = DockStyle.Fill;
+        _status.TextAlign = ContentAlignment.MiddleCenter;
+        _status.ForeColor = Theme.PlayerText;
+        _status.Font = Theme.Font(10.5f, FontStyle.Bold);
+        _overlay.Controls.Add(_status);
+        _stage.Controls.Add(_overlay);
+
+        _osd.Dock = DockStyle.Bottom;
+        _osd.Height = 34;
+        _osd.BackColor = Color.FromArgb(215, 15, 23, 42);
+        _osd.ForeColor = Theme.PlayerText;
+        _osd.Font = Theme.Font(9.5f, FontStyle.Bold);
+        _osd.TextAlign = ContentAlignment.MiddleCenter;
+        _osd.Visible = false;
+        _stage.Controls.Add(_osd);
+
+        BuildControlBar();
+
+        Controls.Add(_stage);
+        Controls.Add(_controlBar);
+
+        _osdTimer.Interval = 3600;
+        _osdTimer.Tick += (_, _) =>
+        {
+            _osdTimer.Stop();
+            _osd.Visible = false;
+        };
+    }
+
+    private void BuildControlBar()
+    {
+        _controlBar.Dock = DockStyle.Bottom;
+        _controlBar.Height = 46;
+        _controlBar.BackColor = Theme.PlayerElevated;
+        _controlBar.Padding = new Padding(12, 0, 12, 0);
+        Theme.EnableDoubleBuffering(_controlBar);
+        _controlBar.Paint += (_, e) =>
+        {
+            using var pen = new Pen(Theme.PlayerBorder, 1f);
+            e.Graphics.DrawLine(pen, 0, 0, _controlBar.Width, 0);
+        };
+
+        var layout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 6,
+            RowCount = 1,
+            BackColor = Theme.PlayerElevated
+        };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); // 0: Now playing
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));  // 1: Stop
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));  // 2: Mute
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 146)); // 3: Volume slider
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 44));  // 4: Volume %
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 78));  // 5: Fullscreen
+
+        _nowPlaying.Dock = DockStyle.Fill;
+        _nowPlaying.ForeColor = Theme.PlayerMuted;
+        _nowPlaying.Font = Theme.Font(9, FontStyle.Bold);
+        _nowPlaying.TextAlign = ContentAlignment.MiddleLeft;
+        _nowPlaying.AutoEllipsis = true;
+        _nowPlaying.Text = "未选择频道";
+        _nowPlaying.Padding = new Padding(16, 0, 8, 0);
+        _nowPlaying.Paint += (_, e) =>
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            var dotColor = _isPlaying ? Theme.Online : Theme.PlayerMuted;
+            using var b = new SolidBrush(dotColor);
+            e.Graphics.FillEllipse(b, 2, (_nowPlaying.Height - 8) / 2f, 8, 8);
+        };
+
+        ConfigureIconButton(_btnStop, VectorIconKind.Stop, "停止播放");
+        _btnStop.Visible = false;
+        _btnStop.Click += (_, _) =>
+        {
+            StopRequested?.Invoke(this, EventArgs.Empty);
+            SetNowPlaying(null);
+        };
+
+        ConfigureIconButton(_btnMute, VectorIconKind.VolumeOn, "静音 / 取消静音");
+        _btnMute.Paint += (_, e) =>
+        {
+            var kind = _isMuted || _volume.Value == 0 ? VectorIconKind.VolumeMute : VectorIconKind.VolumeOn;
+            var color = _isMuted ? Theme.Error : Theme.PlayerText;
+            AppAssets.DrawIcon(e.Graphics, kind, new RectangleF((_btnMute.Width - 16) / 2f, (_btnMute.Height - 16) / 2f, 16, 16), color, 1.7f);
+        };
+        _btnMute.Click += (_, _) =>
+        {
+            if (Player is null) return;
+            Player.Mute = !Player.Mute;
+            SyncFromPlayer();
+        };
+
+        _volume.Minimum = 0;
+        _volume.Maximum = 125;
+        _volume.Value = 100;
+        _volume.Dock = DockStyle.Fill;
+        _volume.Margin = new Padding(4, 10, 4, 10);
+        _volume.ValueChanged += (_, _) =>
+        {
+            _volumeLabel.Text = $"{_volume.Value}%";
+            ApplyVolume();
+            _btnMute.Invalidate();
+        };
+
+        _volumeLabel.Dock = DockStyle.Fill;
+        _volumeLabel.ForeColor = Theme.PlayerMuted;
+        _volumeLabel.Font = Theme.Font(8.5f, FontStyle.Bold);
+        _volumeLabel.TextAlign = ContentAlignment.MiddleLeft;
+        _volumeLabel.Text = "100%";
+
+        _btnFullscreen.Text = "  全屏";
+        _btnFullscreen.Dock = DockStyle.Fill;
+        _btnFullscreen.FlatStyle = FlatStyle.Flat;
+        _btnFullscreen.BackColor = Theme.PlayerControl;
+        _btnFullscreen.ForeColor = Theme.PlayerText;
+        _btnFullscreen.Font = Theme.Font(8.5f, FontStyle.Bold);
+        _btnFullscreen.Cursor = Cursors.Hand;
+        _btnFullscreen.Margin = new Padding(4, 8, 0, 8);
+        _btnFullscreen.FlatAppearance.BorderColor = Theme.PlayerBorder;
+        _btnFullscreen.FlatAppearance.MouseOverBackColor = Theme.PlayerControlHover;
+        _btnFullscreen.TextAlign = ContentAlignment.MiddleRight;
+        _btnFullscreen.Padding = new Padding(0, 0, 10, 0);
+        _btnFullscreen.Paint += (_, e) =>
+        {
+            AppAssets.DrawIcon(e.Graphics, VectorIconKind.Fullscreen,
+                new RectangleF(10, (_btnFullscreen.Height - 14) / 2f, 14, 14), Theme.PlayerText, 1.6f);
+        };
+        _btnFullscreen.Click += (_, _) => FullscreenRequested?.Invoke(this, EventArgs.Empty);
+
+        layout.Controls.Add(_nowPlaying, 0, 0);
+        layout.Controls.Add(_btnStop, 1, 0);
+        layout.Controls.Add(_btnMute, 2, 0);
+        layout.Controls.Add(_volume, 3, 0);
+        layout.Controls.Add(_volumeLabel, 4, 0);
+        layout.Controls.Add(_btnFullscreen, 5, 0);
+        _controlBar.Controls.Add(layout);
+    }
+
+    private static void ConfigureIconButton(Button btn, VectorIconKind kind, string tooltip)
+    {
+        btn.Dock = DockStyle.Fill;
+        btn.FlatStyle = FlatStyle.Flat;
+        btn.BackColor = Theme.PlayerElevated;
+        btn.ForeColor = Theme.PlayerText;
+        btn.Cursor = Cursors.Hand;
+        btn.Margin = new Padding(2, 7, 2, 7);
+        btn.FlatAppearance.BorderSize = 0;
+        btn.FlatAppearance.MouseOverBackColor = Theme.PlayerControl;
+        btn.AccessibleName = tooltip;
+        if (kind == VectorIconKind.Stop)
+        {
+            btn.Paint += (_, e) =>
+                AppAssets.DrawIcon(e.Graphics, VectorIconKind.Stop,
+                    new RectangleF((btn.Width - 14) / 2f, (btn.Height - 14) / 2f, 14, 14), Theme.PlayerMuted, 1.7f);
+        }
+    }
+
+    public void SetNowPlaying(Channel? channel)
+    {
+        if (channel is null)
+        {
+            _isPlaying = false;
+            _nowPlaying.Text = "未选择频道";
+            _nowPlaying.ForeColor = Theme.PlayerMuted;
+            _btnStop.Visible = false;
+            _idleStage.Visible = true;
+            _idleStage.BringToFront();
+        }
+        else
+        {
+            _isPlaying = true;
+            _nowPlaying.Text = $"正在播放：{channel.Name}  ·  {channel.CountryDisplay}";
+            _nowPlaying.ForeColor = Theme.PlayerText;
+            _btnStop.Visible = true;
+            _idleStage.Visible = false;
+        }
+        _nowPlaying.Invalidate();
+    }
+
+    /// <summary>按播放器当前音量/静音状态同步滑块与按钮显示。</summary>
+    public void SyncFromPlayer()
+    {
+        if (Player is null)
+            return;
+        var clamped = Math.Clamp(Player.Volume, _volume.Minimum, _volume.Maximum);
+        if (_volume.Value != clamped)
+            _volume.Value = clamped;
+        _volumeLabel.Text = $"{_volume.Value}%";
+        _isMuted = Player.Mute;
+        _btnMute.Invalidate();
+    }
+
+    private void ApplyVolume()
+    {
+        if (Player is not null)
+            Player.Volume = _volume.Value;
+    }
+
+    /// <summary>显示 OSD 提示，3.6 秒后自动隐藏。</summary>
+    public void ShowOsd(string text)
+    {
+        _osd.Text = text;
+        _osd.Visible = true;
+        _osd.BringToFront();
+        _osdTimer.Stop();
+        _osdTimer.Start();
+    }
+
+    /// <summary>切换全屏模式：隐藏控制栏并显示快捷键提示，退出时恢复。</summary>
+    public void SetFullscreenMode(bool fullscreen)
+    {
+        _controlBar.Visible = !fullscreen;
+        if (fullscreen)
+            ShowOsd("双击或按 ESC 退出全屏 ｜ ↑ 加大音量 ｜ ↓ 降低音量直至静音 ｜ M 静音 / 取消静音");
+        else
+        {
+            _osdTimer.Stop();
+            _osd.Visible = false;
+        }
+    }
+
+    public void ShowStatus(string message)
+    {
+        _status.Text = message;
+        _overlay.Visible = true;
+        _overlay.BringToFront();
+    }
+
+    public void HideStatus() => _overlay.Visible = false;
+
+    private sealed class VolumeSlider : Control
+    {
+        private int _minimum;
+        private int _maximum = 125;
+        private int _value = 100;
+        private bool _dragging;
+        private bool _hovered;
+
+        public event EventHandler? ValueChanged;
+
+        public int Minimum { get => _minimum; set { _minimum = value; Invalidate(); } }
+        public int Maximum { get => _maximum; set { _maximum = value; Invalidate(); } }
+
+        public int Value
+        {
+            get => _value;
+            set
+            {
+                var clamped = Math.Clamp(value, _minimum, _maximum);
+                if (clamped == _value) return;
+                _value = clamped;
+                Invalidate();
+                ValueChanged?.Invoke(this, EventArgs.Empty);
+            }
+        }
+
+        public VolumeSlider()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            Cursor = Cursors.Hand;
+            BackColor = Theme.PlayerElevated;
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hovered = true; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hovered = false; Invalidate(); }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button == MouseButtons.Left)
+            {
+                _dragging = true;
+                Capture = true;
+                UpdateFromX(e.X);
+            }
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (_dragging)
+                UpdateFromX(e.X);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (_dragging)
+            {
+                _dragging = false;
+                Capture = false;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            Value += e.Delta > 0 ? 5 : -5;
+        }
+
+        private void UpdateFromX(int x)
+        {
+            const int pad = 7;
+            var span = Math.Max(1, Width - pad * 2);
+            var ratio = Math.Clamp((x - pad) / (float)span, 0f, 1f);
+            Value = _minimum + (int)Math.Round(ratio * (_maximum - _minimum));
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(BackColor);
+
+            const int pad = 7;
+            var trackW = Math.Max(10, Width - pad * 2);
+            var cy = Height / 2f;
+            var ratio = _maximum > _minimum ? (_value - _minimum) / (float)(_maximum - _minimum) : 0f;
+            var fillW = trackW * ratio;
+
+            var trackRect = new Rectangle(pad, (int)(cy - 2.5f), trackW, 5);
+            using (var trackPath = Theme.RoundedRect(trackRect, 2))
+            using (var trackBrush = new SolidBrush(Theme.PlayerControlHover))
+                g.FillPath(trackBrush, trackPath);
+
+            if (fillW > 2)
+            {
+                var fillRect = new Rectangle(pad, (int)(cy - 2.5f), Math.Max(4, (int)Math.Round(fillW)), 5);
+                using var fillPath = Theme.RoundedRect(fillRect, 2);
+                using var fillBrush = new LinearGradientBrush(
+                    new PointF(pad, cy), new PointF(pad + trackW, cy),
+                    Theme.Primary, Theme.Accent);
+                g.FillPath(fillBrush, fillPath);
+            }
+
+            var thumbR = _dragging || _hovered ? 6.5f : 5.5f;
+            var tx = pad + fillW;
+            using var thumbBrush = new SolidBrush(Color.White);
+            using var thumbBorder = new Pen(Theme.Primary, 1.5f);
+            g.FillEllipse(thumbBrush, tx - thumbR, cy - thumbR, thumbR * 2, thumbR * 2);
+            g.DrawEllipse(thumbBorder, tx - thumbR, cy - thumbR, thumbR * 2, thumbR * 2);
+        }
+    }
+}

@@ -1,0 +1,38 @@
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$project = Join-Path $root 'src\IptvDesktop\IptvDesktop.csproj'
+$out = Join-Path $root 'publish\app'
+$zip = Join-Path $root 'vendor\vlc-3.0.24-win64.zip'
+$vlc = Join-Path $root 'vendor\vlc'
+$sevenZip = 'C:\Program Files\7-Zip\7z.exe'
+
+if (-not (Test-Path (Join-Path $vlc 'libvlc.dll')) -and (Test-Path $zip)) {
+    Write-Host 'Unpacking portable VLC runtime...'
+    & $sevenZip x $zip "-o$vlc" -y | Out-Null
+    $nested = Join-Path $vlc 'vlc-3.0.24'
+    if (Test-Path $nested) {
+        Get-ChildItem $nested | Move-Item -Destination $vlc -Force
+    }
+}
+
+if (Test-Path $out) {
+    cmd /c rd /s /q $out
+}
+
+Write-Host 'Publishing self-contained single-file app...'
+& dotnet publish $project -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o $out
+if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed: $LASTEXITCODE" }
+
+if (-not (Test-Path (Join-Path $vlc 'libvlc.dll'))) {
+    Write-Warning 'VLC runtime not found; embedded player will be unavailable.'
+} else {
+    $vlcOut = Join-Path $out 'vlc'
+    if (-not (Test-Path $vlcOut)) { New-Item -ItemType Directory -Path $vlcOut | Out-Null }
+    Copy-Item (Join-Path $vlc 'libvlc.dll') $vlcOut -Force
+    Copy-Item (Join-Path $vlc 'libvlccore.dll') $vlcOut -Force
+    $pluginSrc = Join-Path $vlc 'plugins'
+    $pluginDst = Join-Path $vlcOut 'plugins'
+    Copy-Item $pluginSrc $pluginDst -Recurse -Force
+}
+
+Write-Host "Publish done: $out"

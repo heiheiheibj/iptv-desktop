@@ -1,0 +1,91 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace IptvDesktop.Services;
+
+public static class CacheStore
+{
+    private static readonly JsonSerializerOptions ReadOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    private static readonly JsonSerializerOptions WriteOptions = new()
+    {
+        WriteIndented = false,
+        PropertyNameCaseInsensitive = true,
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    public static string CacheDirectory { get; } = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "IptvDesktop",
+        "v1");
+
+    static CacheStore() => Directory.CreateDirectory(CacheDirectory);
+
+    public static string PathFor(string fileName) => Path.Combine(CacheDirectory, fileName);
+
+    public static T? ReadJson<T>(string fileName) where T : class
+    {
+        try
+        {
+            var path = PathFor(fileName);
+            if (!File.Exists(path))
+                return null;
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536);
+            return JsonSerializer.Deserialize<T>(stream, ReadOptions);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static void WriteJson<T>(string fileName, T value)
+    {
+        var path = PathFor(fileName);
+        var tmp = path + ".tmp";
+        try
+        {
+            using (var stream = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+            {
+                JsonSerializer.Serialize(stream, value, WriteOptions);
+            }
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+        }
+    }
+
+    public static string? ReadText(string fileName)
+    {
+        try
+        {
+            var path = PathFor(fileName);
+            return File.Exists(path) ? File.ReadAllText(path) : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static void WriteText(string fileName, string content)
+    {
+        var path = PathFor(fileName);
+        var tmp = path + ".tmp";
+        try
+        {
+            File.WriteAllText(tmp, content);
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+        }
+    }
+}
