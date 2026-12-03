@@ -315,7 +315,15 @@ public sealed class FilterPanel : UserControl
         _search.BackColor = Theme.SurfaceMuted;
         _search.ForeColor = Theme.Text;
         _search.Font = Theme.Font(9.5f);
-        _search.PlaceholderText = "搜索 CCTV、News、日语…";
+        // 内置 PlaceholderText 用系统灰，切到暗色皮肤后几乎不可见：改为自绘占位提示，实时取 Theme.Muted。
+        const string placeholder = "搜索 CCTV、News、日语…";
+        _search.Paint += (_, e) =>
+        {
+            if (_search.TextLength > 0)
+                return;
+            TextRenderer.DrawText(e.Graphics, placeholder, _search.Font, _search.ClientRectangle,
+                Theme.Muted, TextFormatFlags.VerticalCenter | TextFormatFlags.Left);
+        };
         _search.GotFocus += (_, _) =>
         {
             _searchFocused = true;

@@ -217,24 +217,25 @@ public partial class MainForm : Form, IMessageFilter
             s.ThemeId = themeId;
             s.ThemeFile = themeFile;
         });
-        // 实时切换：控件绘制全部实时读 Theme.*，重绘全窗体即可，无需重启。
+        // 实时切换：先记录旧调色板，控件树中构造时写入的颜色按角色映射为新主题颜色。
+        var previous = Theme.Current;
         Theme.Apply(Theme.ResolveFromSettings(themeId, themeFile));
-        ApplyThemeToWindow();
+        ApplyThemeToWindow(previous);
         SetStatus($"皮肤已切换：{Theme.Current.DisplayName}");
     }
 
-    /// <summary>递归重绘全窗体控件树，使 Theme 变更立即生效。</summary>
-    private void ApplyThemeToWindow()
+    /// <summary>把整棵控件树（含 SplitContainer 的两个面板）的颜色刷新为新主题并重绘。</summary>
+    private void ApplyThemeToWindow(ThemePalette previous)
     {
+        Theme.ApplyToTree(this, previous);
+        _outer.BackColor = Theme.MapColor(_outer.BackColor, previous, Theme.Current);
+        _outer.Panel1.BackColor = Theme.MapColor(_outer.Panel1.BackColor, previous, Theme.Current);
+        _outer.Panel2.BackColor = Theme.MapColor(_outer.Panel2.BackColor, previous, Theme.Current);
+        _content.BackColor = Theme.MapColor(_content.BackColor, previous, Theme.Current);
+        _content.Panel1.BackColor = Theme.MapColor(_content.Panel1.BackColor, previous, Theme.Current);
+        _content.Panel2.BackColor = Theme.MapColor(_content.Panel2.BackColor, previous, Theme.Current);
+        Theme.ApplyWindowChrome(this);
         Invalidate(true);
-        ApplyThemeRecursive(this);
-    }
-
-    private static void ApplyThemeRecursive(Control control)
-    {
-        control.Invalidate(true);
-        foreach (Control child in control.Controls)
-            ApplyThemeRecursive(child);
     }
 
     protected override void OnHandleCreated(EventArgs e)

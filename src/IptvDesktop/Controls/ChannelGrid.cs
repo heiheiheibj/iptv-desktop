@@ -674,7 +674,7 @@ public sealed class ChannelGrid : DataGridView
         _emptyAction.Location = new Point(122, 156);
         _emptyAction.FlatStyle = FlatStyle.Flat;
         _emptyAction.BackColor = Theme.Primary;
-        _emptyAction.ForeColor = Color.White;
+        _emptyAction.ForeColor = Theme.OnAccentText;
         _emptyAction.Font = Theme.Font(9, FontStyle.Bold);
         _emptyAction.Cursor = Cursors.Hand;
         _emptyAction.FlatAppearance.BorderSize = 0;

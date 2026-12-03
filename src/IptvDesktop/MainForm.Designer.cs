@@ -116,9 +116,9 @@ public partial class MainForm
         };
 
         _btnRefresh = new ActionButton("更新片源", VectorIconKind.Refresh, Theme.PrimarySoft, Theme.Primary, Theme.SelectionBg, Theme.PrimarySoft);
-        _btnCheck = new ActionButton("开始测活", VectorIconKind.Check, Theme.Online, Color.White, Theme.OnlineHover, Theme.Online);
+        _btnCheck = new ActionButton("开始测活", VectorIconKind.Check, Theme.Online, Theme.OnAccentText, Theme.OnlineHover, Theme.Online);
         _btnStop = new ActionButton("停止", VectorIconKind.Stop, Theme.ErrorBg, Theme.ErrorText, Theme.ErrorHover, Theme.ErrorBg) { Enabled = false };
-        _btnSummary = new ActionButton("分类统计", VectorIconKind.Summary, Theme.SurfaceMuted, Theme.TextSecondary, Theme.SurfaceHover, Theme.Border);
+        _btnSummary = new ActionButton("分类统计", VectorIconKind.Summary, Theme.SurfaceMuted, Theme.TextSecondary, Theme.SurfaceHover, Theme.Border) { Visible = false };
         _btnTheme = new ActionButton("皮肤", VectorIconKind.Palette, Theme.PrimarySoft, Theme.Primary, Theme.SelectionBg, Theme.PrimarySoft);
         _btnFavorites = new ActionButton("收藏", VectorIconKind.Star, Theme.SurfaceMuted, Theme.WarningText, Theme.SurfaceHover, Theme.Border);
         _btnRecent = new ActionButton("最近", VectorIconKind.Tv, Theme.SurfaceMuted, Theme.TextSecondary, Theme.SurfaceHover, Theme.Border);
@@ -298,13 +298,13 @@ public partial class MainForm
         return pill;
     }
 
-    private sealed class ActionButton : Control
+    private sealed class ActionButton : Control, Theme.IThemeAware
     {
         private readonly VectorIconKind _icon;
-        private readonly Color _bg;
-        private readonly Color _fg;
-        private readonly Color _hoverBg;
-        private readonly Color _borderColor;
+        private Color _bg;
+        private Color _fg;
+        private Color _hoverBg;
+        private Color _borderColor;
         private bool _hovered;
         private bool _pressed;
 
@@ -325,6 +325,15 @@ public partial class MainForm
             TabStop = true;
             AccessibleName = text;
             AccessibleRole = AccessibleRole.PushButton;
+        }
+
+        public void ApplyTheme(ThemePalette previous, ThemePalette current)
+        {
+            _bg = Theme.MapColor(_bg, previous, current);
+            _fg = Theme.MapColor(_fg, previous, current);
+            _hoverBg = Theme.MapColor(_hoverBg, previous, current);
+            _borderColor = Theme.MapColor(_borderColor, previous, current);
+            Invalidate();
         }
 
         protected override void OnKeyDown(KeyEventArgs e)

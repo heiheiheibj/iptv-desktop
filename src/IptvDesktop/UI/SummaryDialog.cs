@@ -90,7 +90,7 @@ public sealed class SummaryDialog : Form
             Padding = new Padding(0, 6, 0, 0)
         };
 
-        var btnClose = ActionBtn("关闭", Theme.Primary, Color.White, (_, _) => Close());
+        var btnClose = ActionBtn("关闭", Theme.Primary, Theme.OnAccentText, (_, _) => Close());
         var btnCopy = ActionBtn("复制全文", Theme.Surface, Theme.Text, (_, _) =>
         {
             Clipboard.SetText(fullText);

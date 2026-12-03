@@ -56,7 +56,7 @@ public sealed class ChannelDetailsDialog : Form
             Height = 30,
             FlatStyle = FlatStyle.Flat,
             BackColor = Theme.Primary,
-            ForeColor = Color.White,
+            ForeColor = Theme.OnAccentText,
             Font = Theme.Font(9, FontStyle.Bold),
             Cursor = Cursors.Hand
         };

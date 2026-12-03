@@ -1,4 +1,5 @@
 using System.Drawing.Drawing2D;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 
@@ -122,6 +123,56 @@ public static class Theme
 
     /// <summary>当前生效的调色板。</summary>
     public static ThemePalette Current => _current;
+
+    /// <summary>彩色按钮上的前景文字色：刻意不与任何调色板颜色相同，避免主题映射时误改。</summary>
+    public static readonly Color OnAccentText = Color.FromArgb(255, 255, 254);
+
+    /// <summary>自绘控件在主题切换时刷新自己缓存的颜色字段（普通控件由 ApplyToTree 自动映射）。</summary>
+    public interface IThemeAware
+    {
+        void ApplyTheme(ThemePalette previous, ThemePalette current);
+    }
+
+    /// <summary>把旧调色板里的颜色值映射为新调色板同角色的颜色；非主题色原样返回。</summary>
+    public static Color MapColor(Color color, ThemePalette from, ThemePalette to)
+    {
+        foreach (var prop in typeof(ThemePalette).GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (prop.PropertyType != typeof(Color))
+                continue;
+            if (prop.GetValue(from) is Color oldColor && oldColor == color
+                && prop.GetValue(to) is Color newColor)
+                return newColor;
+        }
+        return color;
+    }
+
+    /// <summary>
+    /// 递归把控件树上所有构造时写入的 Theme 颜色属性刷新为新主题。
+    /// 自绘控件若缓存了颜色字段，需实现 IThemeAware 自行刷新。
+    /// </summary>
+    public static void ApplyToTree(Control root, ThemePalette previous)
+    {
+        var current = _current;
+        Walk(root);
+
+        void Walk(Control control)
+        {
+            if (control is IThemeAware aware)
+                aware.ApplyTheme(previous, current);
+
+            control.BackColor = MapColor(control.BackColor, previous, current);
+            control.ForeColor = MapColor(control.ForeColor, previous, current);
+            if (control is Button button)
+            {
+                button.FlatAppearance.BorderColor = MapColor(button.FlatAppearance.BorderColor, previous, current);
+                button.FlatAppearance.MouseOverBackColor = MapColor(button.FlatAppearance.MouseOverBackColor, previous, current);
+                button.FlatAppearance.MouseDownBackColor = MapColor(button.FlatAppearance.MouseDownBackColor, previous, current);
+            }
+            foreach (Control child in control.Controls)
+                Walk(child);
+        }
+    }
 
     /// <summary>内置主题（亮 / 暗 / 纯黑）。</summary>
     public static IReadOnlyList<ThemePalette> BuiltIn { get; } =
