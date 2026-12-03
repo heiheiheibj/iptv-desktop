@@ -115,7 +115,7 @@ public partial class MainForm
             Margin = new Padding(0, 2, 12, 0)
         };
 
-        _btnRefresh = new ActionButton("更新片源", VectorIconKind.Refresh, Theme.PrimarySoft, Theme.Primary, Theme.SelectionBg, Theme.PrimarySoft);
+        _btnRefresh = new ActionButton("更新片源", VectorIconKind.Refresh, Theme.PrimarySoft, Theme.Primary, Theme.SelectionBg, Theme.PrimarySoft) { Visible = false };
         _btnCheck = new ActionButton("开始测活", VectorIconKind.Check, Theme.Online, Theme.OnAccentText, Theme.OnlineHover, Theme.Online);
         _btnStop = new ActionButton("停止", VectorIconKind.Stop, Theme.ErrorBg, Theme.ErrorText, Theme.ErrorHover, Theme.ErrorBg) { Enabled = false };
         _btnSummary = new ActionButton("分类统计", VectorIconKind.Summary, Theme.SurfaceMuted, Theme.TextSecondary, Theme.SurfaceHover, Theme.Border) { Visible = false };
