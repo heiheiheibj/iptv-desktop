@@ -6,6 +6,9 @@ namespace IptvDesktop.Services;
 public sealed class CatalogService
 {
     public const string DefaultSourceUrl = "https://iptv-org.github.io/iptv/index.m3u";
+    /// <summary>随发布包分发的 M3U 路径（优先使用，避免用户机器联网下载片源）。</summary>
+    public static string BundledM3uPath =>
+        Path.Combine(AppContext.BaseDirectory, "data", "index.m3u");
     private const string CatalogFile = "catalog.json";
     private const string SummaryFile = "catalog-summary.txt";
     private const int LoadTimeoutSeconds = 12;
@@ -82,9 +85,45 @@ public sealed class CatalogService
     public async Task<Catalog> LoadAsync(
         string sourceUrl,
         IProgress<string>? progress = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool preferBundled = false)
     {
         var cached = await LoadCachedAsync(cancellationToken).ConfigureAwait(false);
+
+        // 首次启动优先用随包分发的 M3U：用户机器无需联网下载片源，直接得到完整频道列表。
+        if (preferBundled && File.Exists(BundledM3uPath))
+        {
+            try
+            {
+                progress?.Report("正在从内置片源读取频道…");
+                var text = await File.ReadAllTextAsync(BundledM3uPath, cancellationToken).ConfigureAwait(false);
+                var parsed = M3uParser.Parse(text);
+                var channels = Dedupe(parsed.Channels);
+                var summary = BuildSummary(channels, sourceUrl, parsed.EpgUrl);
+                var oldKeys = cached?.Channels.Select(c => c.Key).ToHashSet(StringComparer.OrdinalIgnoreCase)
+                              ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var newKeys = channels.Select(c => c.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var result = new Catalog
+                {
+                    Channels = channels,
+                    EpgUrl = parsed.EpgUrl,
+                    Summary = summary,
+                    FromCache = false,
+                    LoadedAt = DateTimeOffset.UtcNow,
+                    AddedSincePrevious = newKeys.Count(k => !oldKeys.Contains(k)),
+                    RemovedSincePrevious = oldKeys.Count(k => !newKeys.Contains(k))
+                };
+                CacheStore.WriteJson(CatalogFile, result);
+                CacheStore.WriteText(SummaryFile, summary.ToReadableText());
+                RecordChange(result.AddedSincePrevious, result.RemovedSincePrevious, channels.Count);
+                progress?.Report($"内置片源加载完成：{channels.Count} 个频道");
+                return result;
+            }
+            catch (Exception ex)
+            {
+                progress?.Report($"内置片源读取失败：{ex.Message}，改用缓存或网络片源");
+            }
+        }
 
         if (!_isOnline())
         {

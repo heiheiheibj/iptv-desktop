@@ -4,7 +4,8 @@
 
 ## 功能
 
-- 拉取并解析 `index.m3u`，识别 `tvg-id`、`tvg-logo`、`group-title`、`http-user-agent`、`http-referrer` 与 `#EXTVLCOPT`。
+- 内置 `index.m3u` 片源随程序分发，启动时直接读取本地频道列表，**无需联网下载片源**；点击「更新片源」才联网拉最新版。
+- 解析 `tvg-id`、`tvg-logo`、`group-title`、`http-user-agent`、`http-referrer` 与 `#EXTVLCOPT`。
 - 按 **国家 / 地区 + 分类 + 语言 + 关键字** 四维组合筛选；支持搜索防抖与虚拟列表。
 - 多线程并发测活（默认 16，可调 4~64），显示在线状态、HTTP 状态与延迟，支持随时取消。
 - HEAD 优先、Range GET 回退；结果写入本地缓存，可只看在线、按延迟排序。
@@ -58,7 +59,7 @@ Invoke-WebRequest -Uri 'https://free.nchc.org.tw/vlc/vlc/3.0.24/win64/vlc-3.0.24
 ## 运行与使用
 
 1. 双击 `publish\app\IptvDesktop.exe`。
-2. 首次启动自动拉取片源，状态栏显示频道总数。
+2. 首次启动从程序目录 `data\index.m3u` 读取频道（无需联网），状态栏显示频道总数；首次引导会问是否立即扫描这些频道的在线状态。需要最新版时点「更新片源」联网拉取。
 3. 左侧筛选：搜索框支持频道名、国家、分类、语言、URL；勾选国家/分类/语言可组合过滤。
 4. 顶部工具栏：
    - 更新电视台：重新拉取片源 URL，新增频道加入、失效频道删除，并重写本地 catalog.json。

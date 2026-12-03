@@ -297,7 +297,7 @@ public partial class MainForm : Form, IMessageFilter
 
     private void ShowFirstRunCheckPrompt()
     {
-        if (_firstScanPrompted || _results.Count > 0 || IsDisposed)
+        if (_firstScanPrompted || _results.Count > 0 || IsDisposed || _view.Count == 0)
             return;
 
         _firstScanPrompted = true;
@@ -531,7 +531,8 @@ public partial class MainForm : Form, IMessageFilter
             var catalog = await _catalogService.LoadAsync(
                 CatalogService.DefaultSourceUrl,
                 new Progress<string>(SetStatus),
-                _loadCts.Token);
+                _loadCts.Token,
+                preferBundled: !forceRefresh);
 
             if (!catalog.FromCache && catalog.Channels.Count > 0)
                 _results = await Task.Run(

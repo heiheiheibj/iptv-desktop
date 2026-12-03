@@ -55,6 +55,15 @@ if (Test-Path $themesSrc) {
     Copy-Item (Join-Path $themesSrc '*') $themesOut -Force
 }
 
+# 内置 M3U 片源：用户机器无需联网下载片源，直接从本地读取频道列表。
+$m3uSrc = Join-Path $root 'data\index.m3u'
+if (Test-Path $m3uSrc) {
+    $dataOut = Join-Path $out 'data'
+    if (-not (Test-Path $dataOut)) { New-Item -ItemType Directory -Path $dataOut | Out-Null }
+    Copy-Item $m3uSrc (Join-Path $dataOut 'index.m3u') -Force
+    Write-Host ("Bundled M3U: {0:N1} MB" -f ((Get-Item $m3uSrc).Length / 1MB))
+}
+
 # 内置台标种子：持久种子库 ∪ 本机当前缓存（去重取并集），
 # 这样清空缓存/按需拷回后重新打包也不会丢失已有台标。
 Write-Host 'Bundling logo seed cache...'
