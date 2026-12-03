@@ -300,13 +300,6 @@ public partial class MainForm : Form, IMessageFilter
         _themeId = settings?.ThemeId ?? Theme.Current.Id;
         _themeFile = settings?.ThemeFile;
         _firstScanPrompted = settings?.FirstScanPrompted ?? false;
-        if (settings is not null)
-        {
-            _numericConcurrency.Value = Math.Clamp(settings.CheckConcurrency,
-                (int)_numericConcurrency.Minimum, (int)_numericConcurrency.Maximum);
-            _numericTimeout.Value = Math.Clamp(settings.CheckTimeoutSeconds,
-                (int)_numericTimeout.Minimum, (int)_numericTimeout.Maximum);
-        }
         if (settings is not null && _player.IsReady)
         {
             _player.Volume = Math.Clamp(settings.Volume, 0, 125);
@@ -536,8 +529,6 @@ public partial class MainForm : Form, IMessageFilter
                 ThemeId = _themeId,
                 ThemeFile = _themeFile,
                 FirstScanPrompted = _firstScanPrompted,
-                CheckConcurrency = (int)_numericConcurrency.Value,
-                CheckTimeoutSeconds = (int)_numericTimeout.Value,
                 UpdatedAtUtc = DateTimeOffset.UtcNow
             });
         _checkCts?.Cancel();

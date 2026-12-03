@@ -151,9 +151,7 @@ public partial class MainForm
         actionsFlow.Controls.Add(_btnFavorites);
         actionsFlow.Controls.Add(_btnRecent);
         actionsFlow.Controls.Add(_btnExport);
-        actionsFlow.Controls.Add(MakeDivider());
-        actionsFlow.Controls.Add(MakeNumericPill("并发", _numericConcurrency, 98));
-        actionsFlow.Controls.Add(MakeNumericPill("超时(s)", _numericTimeout, 108));
+        // 并发/超时对普通用户过于技术化，固定用默认值（16 路 / 6 秒），控件保留供代码读取默认值。
 
         // Status & progress area (right-aligned)
         var statusArea = new TableLayoutPanel

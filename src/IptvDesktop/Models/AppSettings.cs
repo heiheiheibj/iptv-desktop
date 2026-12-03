@@ -11,8 +11,5 @@ public sealed class AppSettings
     public string? ThemeFile { get; set; }
     /// <summary>是否已弹过首次测活引导（避免每次启动都提示）。</summary>
     public bool FirstScanPrompted { get; set; }
-    /// <summary>测活并发数与超时秒数（用户可调，重启后保留）。</summary>
-    public int CheckConcurrency { get; set; } = 16;
-    public int CheckTimeoutSeconds { get; set; } = 6;
     public DateTimeOffset UpdatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
 }
