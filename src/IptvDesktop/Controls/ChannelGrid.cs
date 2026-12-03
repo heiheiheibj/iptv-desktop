@@ -8,7 +8,12 @@ namespace IptvDesktop.Controls;
 
 public sealed class ChannelGrid : DataGridView
 {
-    private const int MaxCachedLogos = 500;
+    /// <summary>台标 LRU 上限：64px PNG 单图约 10KB，2000 张约 20MB；须不小于列表上限，否则长列表来回滚动会反复淘汰重载。</summary>
+    private const int MaxCachedLogos = 2000;
+
+    /// <summary>延迟色阶（毫秒）：低于此值绿色，介于两者之间橙色，更高红色。</summary>
+    private const int LatencyGoodMs = 250;
+    private const int LatencyFairMs = 800;
 
     private readonly Dictionary<string, Image?> _logos = new(StringComparer.OrdinalIgnoreCase);
     private readonly LinkedList<string> _logoLru = new();
@@ -424,7 +429,10 @@ public sealed class ChannelGrid : DataGridView
         {
             e.Handled = true;
             var (text, color) = rowResult is { IsOnline: true, LatencyMs: > 0 }
-                ? ($"{rowResult.LatencyMs} ms", rowResult.LatencyMs < 250 ? Theme.OnlineText : rowResult.LatencyMs <= 800 ? Theme.WarningText : Theme.ErrorText)
+                ? ($"{rowResult.LatencyMs} ms",
+                    rowResult.LatencyMs < LatencyGoodMs ? Theme.OnlineText
+                    : rowResult.LatencyMs <= LatencyFairMs ? Theme.WarningText
+                    : Theme.ErrorText)
                 : ("-", Theme.SubtleText);
             var rect = new Rectangle(e.CellBounds.X + 8, e.CellBounds.Y, Math.Max(0, e.CellBounds.Width - 16), e.CellBounds.Height);
             TextRenderer.DrawText(e.Graphics, text, rowResult is { IsOnline: true } ? _fontLatencyOnline : _fontCell,
@@ -496,6 +504,19 @@ public sealed class ChannelGrid : DataGridView
         base.OnCellDoubleClick(e);
         if (e.RowIndex >= 0 && e.RowIndex < _rows.Count)
             ChannelActivated?.Invoke(this, _rows[e.RowIndex]);
+    }
+
+    /// <summary>Enter 播放当前选中频道（DataGridView 默认 Enter 是移到下一行，这里改为与双击一致）。</summary>
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == Keys.Enter
+            && CurrentCell is { RowIndex: >= 0 }
+            && CurrentCell.RowIndex < _rows.Count)
+        {
+            ChannelActivated?.Invoke(this, _rows[CurrentCell.RowIndex]);
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
     }
 
     protected override void OnColumnHeaderMouseClick(DataGridViewCellMouseEventArgs e)

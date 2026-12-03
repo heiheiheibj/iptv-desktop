@@ -18,7 +18,10 @@ public partial class MainForm : Form, IMessageFilter
     }
 
     private const int WmKeyDown = 0x0100;
-    private const int MaxVisibleRows = 600;
+    /// <summary>左侧筛选面板默认分隔位置（像素）。</summary>
+    private const int LeftPaneSplitterDistance = 284;
+    /// <summary>播放器区域默认占下方内容区的高度比例。</summary>
+    private const double PlayerAreaRatio = 0.60;
 
     private readonly ContextMenuStrip _themeMenu = new();
     private readonly FavoriteStore _favorites = new();
@@ -87,10 +90,7 @@ public partial class MainForm : Form, IMessageFilter
         {
             _onlyFavorites = false;
             _onlyRecent = false;
-            _btnFavorites.Text = "收藏";
-            _btnRecent.Text = "最近";
-            _btnFavorites.Invalidate();
-            _btnRecent.Invalidate();
+            UpdateToggleButtons();
             _filterPanel.Clear();
         };
         _grid.SortRequested += (_, req) =>
@@ -113,10 +113,7 @@ public partial class MainForm : Form, IMessageFilter
         {
             _onlyFavorites = !_onlyFavorites;
             if (_onlyFavorites) _onlyRecent = false;
-            _btnRecent.Text = _onlyRecent ? "最近中" : "最近";
-            _btnRecent.Invalidate();
-            _btnFavorites.Text = _onlyFavorites ? "收藏中" : "收藏";
-            _btnFavorites.Invalidate();
+            UpdateToggleButtons();
             _ = ApplyFilterAsync();
             SetStatus(_onlyFavorites
                 ? $"只看收藏：{_favorites.Ids.Count} 个频道"
@@ -125,7 +122,7 @@ public partial class MainForm : Form, IMessageFilter
         var favoriteMenu = new ContextMenuStrip();
         favoriteMenu.Items.Add("导出收藏…", null, (_, _) => ExportFavorites());
         favoriteMenu.Items.Add("导入收藏…", null, (_, _) => ImportFavorites());
-        favoriteMenu.Items.Add("收藏当前列表（最多 600）", null, (_, _) =>
+        favoriteMenu.Items.Add($"收藏当前列表（最多 {ChannelListFilter.MaxVisibleRows:N0}）", null, (_, _) =>
         {
             if (_view.Count == 0)
             {
@@ -157,10 +154,7 @@ public partial class MainForm : Form, IMessageFilter
         {
             _onlyRecent = !_onlyRecent;
             if (_onlyRecent) _onlyFavorites = false;
-            _btnRecent.Text = _onlyRecent ? "最近中" : "最近";
-            _btnFavorites.Text = _onlyFavorites ? "收藏中" : "收藏";
-            _btnRecent.Invalidate();
-            _btnFavorites.Invalidate();
+            UpdateToggleButtons();
             _ = ApplyFilterAsync();
             SetStatus(_onlyRecent ? $"只看最近观看：{_history.Keys.Count} 个频道" : "已显示全部频道");
         };
@@ -177,6 +171,15 @@ public partial class MainForm : Form, IMessageFilter
         _channelCountBadge.Text = "正在读取缓存…";
 
         Application.AddMessageFilter(this);
+    }
+
+    /// <summary>收藏/最近切换按钮的统一文案刷新。</summary>
+    private void UpdateToggleButtons()
+    {
+        _btnFavorites.Text = _onlyFavorites ? "收藏中" : "收藏";
+        _btnRecent.Text = _onlyRecent ? "最近中" : "最近";
+        _btnFavorites.Invalidate();
+        _btnRecent.Invalidate();
     }
 
     private void ShowThemeMenu()
@@ -209,13 +212,29 @@ public partial class MainForm : Form, IMessageFilter
     {
         _themeId = themeId;
         _themeFile = themeFile;
-        var settings = CacheStore.ReadJson<AppSettings>("settings.json") ?? new AppSettings();
-        settings.ThemeId = themeId;
-        settings.ThemeFile = themeFile;
-        settings.UpdatedAtUtc = DateTimeOffset.UtcNow;
-        CacheStore.WriteJson("settings.json", settings);
-        MessageBox.Show(this, "皮肤已切换，重启程序后生效。", "IPTV 播放器",
-            MessageBoxButtons.OK, MessageBoxIcon.Information);
+        AppSettingsStore.Update(s =>
+        {
+            s.ThemeId = themeId;
+            s.ThemeFile = themeFile;
+        });
+        // 实时切换：控件绘制全部实时读 Theme.*，重绘全窗体即可，无需重启。
+        Theme.Apply(Theme.ResolveFromSettings(themeId, themeFile));
+        ApplyThemeToWindow();
+        SetStatus($"皮肤已切换：{Theme.Current.DisplayName}");
+    }
+
+    /// <summary>递归重绘全窗体控件树，使 Theme 变更立即生效。</summary>
+    private void ApplyThemeToWindow()
+    {
+        Invalidate(true);
+        ApplyThemeRecursive(this);
+    }
+
+    private static void ApplyThemeRecursive(Control control)
+    {
+        control.Invalidate(true);
+        foreach (Control child in control.Controls)
+            ApplyThemeRecursive(child);
     }
 
     protected override void OnHandleCreated(EventArgs e)
@@ -227,13 +246,24 @@ public partial class MainForm : Form, IMessageFilter
     /// <summary>
     /// 全局键盘过滤：全屏时视频由 VLC 原生子窗口渲染并持有焦点，
     /// 按键不经过 WinForms 控件事件，必须在消息分发前拦截。
+    /// 常规窗口下只全局接管 PgUp/PgDn 换台（输入控件内不拦截）。
     /// </summary>
     public bool PreFilterMessage(ref Message m)
     {
-        if (m.Msg != WmKeyDown || !_isFullscreen)
+        if (m.Msg != WmKeyDown)
             return false;
 
         var key = (Keys)m.WParam.ToInt64() & Keys.KeyCode;
+        if (!_isFullscreen)
+        {
+            if (key is Keys.Prior or Keys.Next && !IsTypingControlFocused())
+            {
+                SwitchChannel(key == Keys.Prior ? -1 : 1);
+                return true;
+            }
+            return false;
+        }
+
         switch (key)
         {
             case Keys.Escape:
@@ -262,9 +292,40 @@ public partial class MainForm : Form, IMessageFilter
         }
     }
 
-    protected override async void OnLoad(EventArgs e)
+    private bool IsTypingControlFocused()
+    {
+        var control = ActiveControl;
+        while (control is not null)
+        {
+            if (control is TextBoxBase or NumericUpDown or ComboBox)
+                return true;
+            control = control.Parent;
+        }
+        return false;
+    }
+
+    protected override void OnLoad(EventArgs e)
     {
         base.OnLoad(e);
+        // async void OnLoad 会让未捕获异常直接炸到全局处理器，改为 async Task + 兜底日志。
+        _ = OnLoadCoreAsync();
+    }
+
+    private async Task OnLoadCoreAsync()
+    {
+        try
+        {
+            await LoadCoreAsync().ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("启动初始化失败", ex);
+            SetStatus($"启动初始化出现问题：{ex.Message}", StatusSeverity.Warning);
+        }
+    }
+
+    private async Task LoadCoreAsync()
+    {
         SetStatus("正在读取本地缓存…");
         ActiveControl = _grid;
 
@@ -287,7 +348,7 @@ public partial class MainForm : Form, IMessageFilter
 
         // 并发在后台加载本地缓存与初始化 LibVLC，窗口打开即响应，不阻塞界面。
         var resultsTask = Task.Run(() => _checker.LoadCached().Results);
-        var settingsTask = Task.Run(() => CacheStore.ReadJson<AppSettings>("settings.json"));
+        var settingsTask = Task.Run(AppSettingsStore.Load);
         var playerInitTask = _player.InitializeAsync();
         var cachedCatalogTask = _catalogService.LoadCachedAsync();
 
@@ -300,9 +361,10 @@ public partial class MainForm : Form, IMessageFilter
         _themeId = settings?.ThemeId ?? Theme.Current.Id;
         _themeFile = settings?.ThemeFile;
         _firstScanPrompted = settings?.FirstScanPrompted ?? false;
+        RestoreWindowPlacement(settings);
         if (settings is not null && _player.IsReady)
         {
-            _player.Volume = Math.Clamp(settings.Volume, 0, 125);
+            _player.Volume = Math.Clamp(settings.Volume, 0, PlayerService.MaxVolume);
             _player.Mute = settings.Muted;
         }
         _playerPanel.SyncFromPlayer();
@@ -328,6 +390,28 @@ public partial class MainForm : Form, IMessageFilter
 
         // 首启引导等窗口显示后再弹，避免阻塞 OnLoad 的缓存/播放器初始化。
         BeginInvoke(ShowFirstRunCheckPrompt);
+    }
+
+    /// <summary>恢复上次关闭时的窗口位置与大小；显示器已拔掉或尺寸非法时保持默认居中。</summary>
+    private void RestoreWindowPlacement(AppSettings? settings)
+    {
+        if (settings is null || string.IsNullOrWhiteSpace(settings.WindowBounds))
+            return;
+        var parts = settings.WindowBounds.Split(',');
+        if (parts.Length != 4
+            || !parts.All(p => int.TryParse(p.Trim(), out _)))
+            return;
+        var bounds = new Rectangle(
+            int.Parse(parts[0]), int.Parse(parts[1]), int.Parse(parts[2]), int.Parse(parts[3]));
+        if (bounds.Width < MinimumSize.Width || bounds.Height < MinimumSize.Height)
+            return;
+        // 防止上次关闭后显示器配置变化导致窗口完全落在屏幕外。
+        var probe = new Rectangle(bounds.X, bounds.Y, 120, 60);
+        if (!Screen.AllScreens.Any(s => s.WorkingArea.IntersectsWith(probe)))
+            return;
+        Bounds = bounds;
+        if (Enum.IsDefined(typeof(FormWindowState), settings.WindowStateSaved))
+            WindowState = (FormWindowState)settings.WindowStateSaved;
     }
 
     private void ShowFirstRunCheckPrompt()
@@ -357,19 +441,17 @@ public partial class MainForm : Form, IMessageFilter
     /// <summary>只更新首次引导标记，保留其它设置原值。</summary>
     private static void MarkFirstScanPrompted()
     {
-        var settings = CacheStore.ReadJson<AppSettings>("settings.json") ?? new AppSettings();
-        settings.FirstScanPrompted = true;
-        CacheStore.WriteJson("settings.json", settings);
+        AppSettingsStore.Update(s => s.FirstScanPrompted = true);
     }
 
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
         if (_outer.Width > _outer.SplitterWidth)
-            _outer.SplitterDistance = Math.Clamp(284, 0, _outer.Width - _outer.SplitterWidth);
+            _outer.SplitterDistance = Math.Clamp(LeftPaneSplitterDistance, 0, _outer.Width - _outer.SplitterWidth);
         if (_content.Height > _content.SplitterWidth)
             _content.SplitterDistance = Math.Clamp(
-                (int)(_content.Height * 0.60), 0, _content.Height - _content.SplitterWidth);
+                (int)(_content.Height * PlayerAreaRatio), 0, _content.Height - _content.SplitterWidth);
         ActiveControl = _grid;
     }
 
@@ -398,13 +480,7 @@ public partial class MainForm : Form, IMessageFilter
             e.Handled = true;
             return;
         }
-        if (!_isFullscreen && e.KeyCode == Keys.Space && ActiveControl is not TextBoxBase
-            && ActiveControl is not NumericUpDown && ActiveControl is not ComboBox)
-        {
-            StopPlayback();
-            e.Handled = true;
-            return;
-        }
+        // 空格不再劫持为停止播放（避免浏览列表时误停）；全屏下用 Backspace 停止。
         // 全屏快捷键（Esc/M/上下键/PgUp/PgDn）统一由 PreFilterMessage 处理：
         // 全屏时 VLC 子窗口抢焦点，普通键盘事件不可靠；这里只保留常规窗口下的分支。
         if (!_isFullscreen && e.KeyCode == Keys.M && ActiveControl is not TextBoxBase && _player is { IsReady: true })
@@ -436,7 +512,7 @@ public partial class MainForm : Form, IMessageFilter
     {
         if (_player is null || !_player.IsReady)
             return;
-        var volume = Math.Clamp(_player.Volume + delta, 0, 125);
+        var volume = Math.Clamp(_player.Volume + delta, 0, PlayerService.MaxVolume);
         _player.Volume = volume;
         if (volume == 0)
             _player.Mute = true;
@@ -521,20 +597,32 @@ public partial class MainForm : Form, IMessageFilter
         Application.RemoveMessageFilter(this);
         NetworkStatus.Changed -= OnNetworkAvailabilityChanged;
         _themeMenu.Dispose();
-        if (_player is { IsReady: true })
-            CacheStore.WriteJson("settings.json", new AppSettings
+        // 统一走增量写：保留 settings.json 中其它字段，不整体覆盖。
+        AppSettingsStore.Update(s =>
+        {
+            if (_player is { IsReady: true })
             {
-                Volume = _player.Volume,
-                Muted = _player.Mute,
-                ThemeId = _themeId,
-                ThemeFile = _themeFile,
-                FirstScanPrompted = _firstScanPrompted,
-                UpdatedAtUtc = DateTimeOffset.UtcNow
-            });
+                s.Volume = _player.Volume;
+                s.Muted = _player.Mute;
+            }
+            s.ThemeId = _themeId;
+            s.ThemeFile = _themeFile;
+            s.FirstScanPrompted = _firstScanPrompted;
+            if (!_isFullscreen && WindowState != FormWindowState.Minimized)
+            {
+                // 最大化时 RestoreBounds 才是还原后的位置。
+                var bounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+                s.WindowBounds = $"{bounds.X},{bounds.Y},{bounds.Width},{bounds.Height}";
+                s.WindowStateSaved = (int)WindowState;
+            }
+        });
         _checkCts?.Cancel();
         _loadCts?.Cancel();
         _logoCts?.Cancel();
         _filterCts?.Cancel();
+        _epgCts?.Cancel();
+        // 给在飞的测活/台标/筛选任务一点收尾时间，避免它们用到已 Dispose 的 HttpClient。
+        Thread.Sleep(300);
         _player?.Dispose();
         _httpClient.Dispose();
         base.OnFormClosing(e);
@@ -552,11 +640,16 @@ public partial class MainForm : Form, IMessageFilter
             catalog.Channels.Select(c => c.Language));
     }
 
+    /// <summary>取消旧 CTS 并返回新 CTS（旧实例不 Dispose，交由 GC）；调用方把返回值赋回字段。</summary>
+    private static CancellationTokenSource CancelSwap(CancellationTokenSource? previous)
+    {
+        previous?.Cancel();
+        return new CancellationTokenSource();
+    }
+
     private async Task LoadCatalogAsync(bool forceRefresh = false)
     {
-        _loadCts?.Cancel();
-        _loadCts?.Dispose();
-        _loadCts = new CancellationTokenSource();
+        var loadCts = _loadCts = CancelSwap(_loadCts);
         var generation = ++_loadGeneration;
         _btnRefresh.Enabled = false;
         _loadInProgress = true;
@@ -566,7 +659,7 @@ public partial class MainForm : Form, IMessageFilter
             var catalog = await _catalogService.LoadAsync(
                 CatalogService.DefaultSourceUrl,
                 new Progress<string>(SetStatus),
-                _loadCts.Token,
+                loadCts.Token,
                 preferBundled: !forceRefresh);
 
             // 基于内存结果做裁剪，不读磁盘；写盘延后到 generation 校验后，避免旧任务覆盖新结果。
@@ -612,6 +705,7 @@ public partial class MainForm : Form, IMessageFilter
         }
         catch (Exception ex)
         {
+            AppLog.Error($"片源加载失败（forceRefresh={forceRefresh}）", ex);
             if (generation != _loadGeneration)
                 return;
             _degradedNoCatalog = _catalog is not { Channels.Count: > 0 };
@@ -694,9 +788,7 @@ public partial class MainForm : Form, IMessageFilter
         }
 
         // 取消仍在运行的旧测活，避免旧结果晚到覆盖新任务。
-        _checkCts?.Cancel();
-        _checkCts?.Dispose();
-        _checkCts = new CancellationTokenSource();
+        var checkCts = _checkCts = CancelSwap(_checkCts);
         var generation = ++_checkGeneration;
         _btnCheck.Enabled = false;
         _btnStop.Enabled = true;
@@ -721,8 +813,8 @@ public partial class MainForm : Form, IMessageFilter
                 (int)_numericTimeout.Value * 1000,
                 liveResults,
                 progress,
-                _checkCts.Token,
-                freshTtl: allChannels || forceAll ? null : TimeSpan.FromHours(6));
+                checkCts.Token,
+                freshTtl: allChannels || forceAll ? null : ChannelChecker.FreshTtl);
             if (generation != _checkGeneration)
                 return; // 已被更新的测活取代
             _results = new ConcurrentDictionary<string, CheckResult>(checkedResults, StringComparer.OrdinalIgnoreCase);
@@ -741,6 +833,7 @@ public partial class MainForm : Form, IMessageFilter
         }
         catch (Exception ex)
         {
+            AppLog.Error("频道测活失败", ex);
             if (generation == _checkGeneration)
                 SetStatus($"检测失败：{ex.Message}", StatusSeverity.Warning);
         }
@@ -768,9 +861,7 @@ public partial class MainForm : Form, IMessageFilter
         }
 
         _logoCaching = true;
-        _logoCts?.Cancel();
-        _logoCts?.Dispose();
-        _logoCts = new CancellationTokenSource();
+        var logoCts = _logoCts = CancelSwap(_logoCts);
         // 刷新发布包种子索引（发布包升级/目录变更后仍可命中，不重复下载）。
         LogoStore.RefreshSeedNames();
         // 存量缓存一次性迁移：旧版落盘的大原图洗成小图（有标记文件，只跑一次）。
@@ -781,7 +872,7 @@ public partial class MainForm : Form, IMessageFilter
         try
         {
             var saved = await LogoStore.CacheAllAsync(
-                _catalog.Channels, 8, progress, _logoCts.Token);
+                _catalog.Channels, 8, progress, logoCts.Token);
             if (saved > 0)
                 SetStatus($"台标缓存完成：新保存 {saved} 个", isBackground: true);
         }
@@ -789,9 +880,10 @@ public partial class MainForm : Form, IMessageFilter
         {
             // Ignore cancel on shutdown/refresh
         }
-        catch
+        catch (Exception ex)
         {
             // Logo caching errors shouldn't disrupt viewing
+            AppLog.Warn($"台标缓存失败：{ex.Message}");
         }
         finally
         {
@@ -817,10 +909,8 @@ public partial class MainForm : Form, IMessageFilter
         var sortCol = _gridSortColumn;
         var sortAsc = _gridSortAscending;
 
-        _filterCts?.Cancel();
-        _filterCts?.Dispose();
-        _filterCts = new CancellationTokenSource();
-        var token = _filterCts.Token;
+        var filterCts = _filterCts = CancelSwap(_filterCts);
+        var token = filterCts.Token;
         var generation = Interlocked.Increment(ref _filterGeneration);
 
         try
@@ -828,7 +918,7 @@ public partial class MainForm : Form, IMessageFilter
             var (filtered, elapsedMs) = await Task.Run(() =>
             {
                 var sw = Stopwatch.StartNew();
-                var list = FilterAndSort(channelsSnapshot, resultsSnapshot, criteria, sortCol, sortAsc, token);
+                var list = ChannelListFilter.FilterAndSort(channelsSnapshot, resultsSnapshot, criteria, sortCol, sortAsc, token);
                 sw.Stop();
                 return (list, sw.ElapsedMilliseconds);
             }, token);
@@ -850,9 +940,10 @@ public partial class MainForm : Form, IMessageFilter
 
             if (!_hasPlaybackFault)
             {
-                var truncated = _view.Count >= MaxVisibleRows && channelsSnapshot.Count > MaxVisibleRows;
+                var maxRows = ChannelListFilter.MaxVisibleRows;
+                var truncated = _view.Count >= maxRows && channelsSnapshot.Count > maxRows;
                 SetStatus(truncated
-                    ? $"显示前 {_view.Count:N0} / {channelsSnapshot.Count:N0} 个频道（列表上限 {MaxVisibleRows}，可用搜索缩小范围；{elapsedMs} ms）"
+                    ? $"显示前 {_view.Count:N0} / {channelsSnapshot.Count:N0} 个频道（列表上限 {maxRows}，可用搜索缩小范围；{elapsedMs} ms）"
                     : $"显示 {_view.Count:N0} / {channelsSnapshot.Count:N0} 个频道（{elapsedMs} ms）");
             }
         }
@@ -864,122 +955,6 @@ public partial class MainForm : Form, IMessageFilter
         {
             SetStatus($"筛选失败：{ex.Message}", StatusSeverity.Warning);
         }
-    }
-
-    private static List<Channel> FilterAndSort(
-        IReadOnlyList<Channel> source,
-        IReadOnlyDictionary<string, CheckResult> results,
-        FilterCriteria criteria,
-        string? sortColumn,
-        bool sortAscending,
-        CancellationToken token)
-    {
-        var list = new List<Channel>(Math.Min(source.Count, 1024));
-        var hasCountry = criteria.Countries.Count > 0;
-        var hasCategory = criteria.Categories.Count > 0;
-        var hasLanguage = criteria.Languages.Count > 0;
-        var hasQuery = !string.IsNullOrWhiteSpace(criteria.Query);
-        var hasLatency = criteria.LatencyMin is not null || criteria.LatencyMax is not null;
-
-        for (var i = 0; i < source.Count; i++)
-        {
-            if ((i & 511) == 0)
-                token.ThrowIfCancellationRequested();
-
-            var c = source[i];
-            if (hasCountry && !criteria.Countries.Contains(c.Country))
-                continue;
-
-            if (hasCategory)
-            {
-                var matchedCat = false;
-                foreach (var cat in c.TranslatedCategories)
-                {
-                    if (criteria.Categories.Contains(cat))
-                    {
-                        matchedCat = true;
-                        break;
-                    }
-                }
-                if (!matchedCat)
-                    continue;
-            }
-
-            if (hasLanguage && !criteria.Languages.Contains(c.Language))
-                continue;
-
-            results.TryGetValue(c.Key, out var res);
-
-            if (criteria.OnlyOnline && res is not { IsOnline: true })
-                continue;
-
-            switch (criteria.StatusFilter)
-            {
-                case "未检测":
-                    if (res is not null && res.Status != CheckStatus.Unknown)
-                        continue;
-                    break;
-                case "在线":
-                    if (res is not { IsOnline: true })
-                        continue;
-                    break;
-                case "离线":
-                    if (res is null || res.IsOnline || res.Status == CheckStatus.Unknown)
-                        continue;
-                    break;
-            }
-
-            if (hasLatency)
-            {
-                if (res is not { IsOnline: true })
-                    continue;
-                if (criteria.LatencyMin is not null && res.LatencyMs < criteria.LatencyMin.Value)
-                    continue;
-                if (criteria.LatencyMax is not null && res.LatencyMs > criteria.LatencyMax.Value)
-                    continue;
-            }
-
-            if (hasQuery)
-            {
-                var q = criteria.Query;
-                var hit = string.IsNullOrEmpty(c.SearchBlob)
-                    ? Contains(c.Name, q) || Contains(c.RawName, q) || Contains(c.Id, q) ||
-                      Contains(c.Country, q) || Contains(c.CountryCode, q) ||
-                      Contains(c.CategoryText, q) || Contains(c.Language, q)
-                    : c.SearchBlob.Contains(q, StringComparison.OrdinalIgnoreCase);
-                if (!hit)
-                    continue;
-            }
-
-            list.Add(c);
-        }
-
-        token.ThrowIfCancellationRequested();
-
-        if (sortColumn is not null)
-        {
-            IEnumerable<Channel> sorted = sortColumn switch
-            {
-                "Name" => OrderByKey(list, c => c.Name, sortAscending, StringComparer.OrdinalIgnoreCase),
-                "Country" => OrderByKey(list, c => c.CountryDisplay, sortAscending, StringComparer.OrdinalIgnoreCase),
-                "Category" => OrderByKey(list, c => c.CategoryText, sortAscending, StringComparer.OrdinalIgnoreCase),
-                "Status" => OrderByKey(list, c => StatusRank(results, c), sortAscending),
-                "Latency" => OrderByKey(list, c => LatencyRank(results, c), sortAscending),
-                _ => list
-            };
-            return sorted.Take(MaxVisibleRows).ToList();
-        }
-
-        if (criteria.SortByLatency)
-            return list.OrderBy(c => LatencyRank(results, c))
-                .ThenBy(c => CountryRank(c)).ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
-                .Take(MaxVisibleRows).ToList();
-
-        // 默认顺序：中国大陆 → 中国香港 → 中国台湾 → 中国澳门 → 其它国家（按名称）→ 频道名。
-        return list.OrderBy(c => CountryRank(c))
-            .ThenBy(c => CountryRank(c) == 4 ? c.CountryDisplay : string.Empty, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
-            .Take(MaxVisibleRows).ToList();
     }
 
     private void PlayChannel(Channel channel) => _ = PlayChannelAsync(channel);
@@ -1009,9 +984,10 @@ public partial class MainForm : Form, IMessageFilter
                         _ = ApplyFilterAsync();
                 });
             }
-            catch
+            catch (Exception ex)
             {
-                // 单台复检失败不影响播放。
+                // 单台复检失败不影响播放，但留下日志便于排障。
+                AppLog.Warn($"频道复检失败：{channel.Name}：{ex.Message}");
             }
         });
     }
@@ -1027,7 +1003,7 @@ public partial class MainForm : Form, IMessageFilter
         try
         {
             _currentChannel = channel;
-            _history.Add(channel.Key);
+            _history.Add(channel.Key, channel.Name);
             _hasPlaybackFault = false;
             _isChannelActive = true;
             _playerPanel.SetPlaybackFault(null, isFatal: false);
@@ -1050,10 +1026,8 @@ public partial class MainForm : Form, IMessageFilter
         try
         {
             // 用独立 CTS：片源加载的取消不应中断 EPG，避免标题栏节目信息永久消失。
-            _epgCts?.Cancel();
-            _epgCts?.Dispose();
-            _epgCts = new CancellationTokenSource();
-            var (current, next) = await _epg.GetNowNextAsync(_catalog?.EpgUrl, channel.Id, _epgCts.Token)
+            var epgCts = _epgCts = CancelSwap(_epgCts);
+            var (current, next) = await _epg.GetNowNextAsync(_catalog?.EpgUrl, channel.Id, epgCts.Token)
                 .ConfigureAwait(false);
             if (IsDisposed || !ReferenceEquals(_currentChannel, channel))
                 return;
@@ -1063,9 +1037,14 @@ public partial class MainForm : Form, IMessageFilter
                     _playerPanel.SetEpg(current?.Title, next?.Title, current?.Description);
             });
         }
-        catch
+        catch (OperationCanceledException)
+        {
+            // 关闭或换台取消，属正常路径。
+        }
+        catch (Exception ex)
         {
             // EPG 拉取失败不影响播放。
+            AppLog.Warn($"EPG 拉取失败：{channel.Name}：{ex.Message}");
         }
     }
 
@@ -1161,102 +1140,7 @@ public partial class MainForm : Form, IMessageFilter
     private void ShowChannelDetails(Channel channel)
     {
         var status = _results.TryGetValue(channel.Key, out var result) ? result : null;
-        var lines = new List<string>
-        {
-            $"频道名称：{channel.Name}",
-            $"原始名称：{channel.RawName}",
-            $"tvg-id：{channel.Id}",
-            $"缓存键：{channel.Key}",
-            $"国家 / 地区：{channel.CountryDisplay}",
-            $"分类：{channel.CategoryText}",
-            $"语言：{channel.Language}",
-            $"播放地址：{channel.Url}",
-            $"台标地址：{channel.Logo ?? "-"}",
-            $"EPG 地址：{_catalog?.EpgUrl ?? "-"}",
-            $"测活状态：{status?.StatusText ?? "未检测"}",
-            $"延迟：{(status is { IsOnline: true } ? $"{status.LatencyMs} ms" : "-")}",
-            $"最后检测：{(status is null ? "-" : status.CheckedAtUtc.LocalDateTime.ToString("yyyy-MM-dd HH:mm:ss"))}",
-            string.Empty,
-            "自定义请求头：",
-            channel.Headers.Count == 0 ? "（无）" : string.Join(Environment.NewLine, channel.Headers.Select(h => $"  {h.Key}: {h.Value}"))
-        };
-        // EPG 节目单（已缓存时瞬时；未缓存时最多等待 3 秒）。
-        try
-        {
-            var programs = _epg.GetProgramsAsync(_catalog?.EpgUrl, channel.Id)
-                .WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
-            if (programs.Count > 0)
-            {
-                lines.Add(string.Empty);
-                lines.Add("【EPG 节目单（当日）】");
-                var now = DateTimeOffset.UtcNow;
-                lines.AddRange(programs.Where(p => p.End > now.AddHours(-2)).Take(30)
-                    .Select(p => $"{p.Start.LocalDateTime:HH:mm}-{p.End.LocalDateTime:HH:mm}  {p.Title}"));
-            }
-        }
-        catch { }
-        var text = string.Join(Environment.NewLine, lines);
-
-        using var dialog = new Form
-        {
-            Text = $"频道详情 - {channel.Name}",
-            Icon = AppAssets.AppIcon,
-            StartPosition = FormStartPosition.CenterParent,
-            ClientSize = new Size(720, 520),
-            MinimumSize = new Size(520, 360),
-            BackColor = Theme.Background,
-            Font = Theme.Font(9.5f)
-        };
-        Theme.ApplyWindowChrome(dialog);
-        var box = new TextBox
-        {
-            Dock = DockStyle.Fill,
-            Multiline = true,
-            ReadOnly = true,
-            ScrollBars = ScrollBars.Vertical,
-            BorderStyle = BorderStyle.None,
-            BackColor = Theme.Surface,
-            ForeColor = Theme.Text,
-            Font = Theme.Font(9.5f),
-            Text = text,
-            Margin = new Padding(12)
-        };
-        var footer = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Bottom,
-            Height = 48,
-            FlowDirection = FlowDirection.RightToLeft,
-            Padding = new Padding(12, 8, 12, 8),
-            BackColor = Theme.Background
-        };
-        var btnCopy = new Button
-        {
-            Text = "复制全部",
-            Width = 100,
-            Height = 30,
-            FlatStyle = FlatStyle.Flat,
-            BackColor = Theme.Primary,
-            ForeColor = Color.White,
-            Font = Theme.Font(9, FontStyle.Bold),
-            Cursor = Cursors.Hand
-        };
-        btnCopy.Click += (_, _) => Clipboard.SetText(text);
-        var btnClose = new Button
-        {
-            Text = "关闭",
-            Width = 80,
-            Height = 30,
-            FlatStyle = FlatStyle.Flat,
-            BackColor = Theme.Surface,
-            ForeColor = Theme.Text,
-            Font = Theme.Font(9),
-            Cursor = Cursors.Hand
-        };
-        btnClose.Click += (_, _) => dialog.Close();
-        footer.Controls.Add(btnCopy);
-        footer.Controls.Add(btnClose);
-        dialog.Controls.Add(box);
-        dialog.Controls.Add(footer);
+        using var dialog = new ChannelDetailsDialog(channel, status, _catalog?.EpgUrl, _epg);
         dialog.ShowDialog(this);
     }
 
@@ -1363,54 +1247,4 @@ public partial class MainForm : Form, IMessageFilter
         }
     }
 
-    private static bool Contains(string? source, string query) =>
-        !string.IsNullOrEmpty(source) && source.Contains(query, StringComparison.OrdinalIgnoreCase);
-
-    /// <summary>国家优先级：中国大陆 → 中国香港 → 中国台湾 → 中国澳门 → 其它按名称。</summary>
-    private static int CountryRank(Channel channel)
-    {
-        var country = channel.Country ?? string.Empty;
-        var code = (channel.CountryCode ?? string.Empty).Trim();
-        if (country.Contains("中国大陆") || code.Equals("CN", StringComparison.OrdinalIgnoreCase) ||
-            code.Equals("CHN", StringComparison.OrdinalIgnoreCase))
-            return 0;
-        if (country.Contains("香港") || code.Equals("HK", StringComparison.OrdinalIgnoreCase) ||
-            code.Equals("HKG", StringComparison.OrdinalIgnoreCase))
-            return 1;
-        if (country.Contains("台湾") || code.Equals("TW", StringComparison.OrdinalIgnoreCase) ||
-            code.Equals("TWN", StringComparison.OrdinalIgnoreCase))
-            return 2;
-        if (country.Contains("澳门") || code.Equals("MO", StringComparison.OrdinalIgnoreCase) ||
-            code.Equals("MAC", StringComparison.OrdinalIgnoreCase))
-            return 3;
-        return 4;
-    }
-
-    private static IOrderedEnumerable<Channel> OrderByKey<TKey>(
-        IEnumerable<Channel> query, Func<Channel, TKey> key, bool ascending, IComparer<TKey>? comparer = null) =>
-        ascending
-            ? (comparer is null ? query.OrderBy(key) : query.OrderBy(key, comparer))
-                .ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
-            : (comparer is null ? query.OrderByDescending(key) : query.OrderByDescending(key, comparer))
-                .ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase);
-
-    /// <summary>状态排序：在线 &lt; HTTP错误 &lt; 超时 &lt; 网络错误 &lt; 地址无效 &lt; 未检测。</summary>
-    private static int StatusRank(IReadOnlyDictionary<string, CheckResult> results, Channel channel) =>
-        results.TryGetValue(channel.Key, out var result)
-            ? result.Status switch
-            {
-                CheckStatus.Online => 0,
-                CheckStatus.HttpError => 1,
-                CheckStatus.Timeout => 2,
-                CheckStatus.NetworkError => 3,
-                CheckStatus.InvalidUrl => 4,
-                _ => 5
-            }
-            : 5;
-
-    /// <summary>延迟排序：未在线/未检测排最后。</summary>
-    private static long LatencyRank(IReadOnlyDictionary<string, CheckResult> results, Channel channel) =>
-        results.TryGetValue(channel.Key, out var result) && result.IsOnline
-            ? result.LatencyMs
-            : long.MaxValue;
 }

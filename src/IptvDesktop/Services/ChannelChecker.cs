@@ -15,6 +15,9 @@ public sealed class CheckResultCache
 
 public sealed class ChannelChecker
 {
+    /// <summary>普通「开始检测」只重测过期频道的 TTL；全目录一轮约 2~5 分钟，6 小时是 freshness 与友好度的折中。</summary>
+    public static readonly TimeSpan FreshTtl = TimeSpan.FromHours(6);
+
     private const string CheckFile = "checks.json";
     private readonly HttpClient _httpClient;
     private readonly Func<bool> _isOnline;

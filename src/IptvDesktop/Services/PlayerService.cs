@@ -7,6 +7,11 @@ namespace IptvDesktop.Services;
 
 public sealed class PlayerService : IDisposable
 {
+    /// <summary>网络缓存（毫秒）：直播流低延迟与抗抖动的折中。</summary>
+    private const int NetworkCachingMs = 1000;
+    /// <summary>音量上限：VLC 允许超 100 的软件增益，125 是不失真的实用上限。</summary>
+    public const int MaxVolume = 125;
+
     private readonly VideoView _view;
     private readonly SemaphoreSlim _playGate = new(1, 1);
     private readonly object _stateLock = new();
@@ -38,7 +43,7 @@ public sealed class PlayerService : IDisposable
         get => _volume;
         set
         {
-            _volume = Math.Clamp(value, 0, 125);
+            _volume = Math.Clamp(value, 0, MaxVolume);
             if (_player is not null && !_disposed)
                 _player.Volume = _volume;
         }
@@ -77,7 +82,7 @@ public sealed class PlayerService : IDisposable
             var options = new List<string>
             {
                 "--no-video-title-show",
-                "--network-caching=1000"
+                $"--network-caching={NetworkCachingMs}"
             };
             if (Directory.Exists(pluginDir))
                 options.Add($"--plugin-path={pluginDir}");
@@ -141,6 +146,7 @@ public sealed class PlayerService : IDisposable
         }
         catch (Exception ex)
         {
+            AppLog.Error("播放器初始化失败", ex);
             Error?.Invoke(this, $"播放器初始化失败：{ex.Message}");
             return false;
         }
@@ -186,7 +192,7 @@ public sealed class PlayerService : IDisposable
                 media.AddOption($":http-user-agent={userAgent}");
             if (channel.Headers.TryGetValue("Referer", out var referer) && !string.IsNullOrWhiteSpace(referer))
                 media.AddOption($":http-referer={referer}");
-            media.AddOption(":network-caching=1000");
+            media.AddOption($":network-caching={NetworkCachingMs}");
 
             lock (_mediaLock)
             {
@@ -225,19 +231,20 @@ public sealed class PlayerService : IDisposable
             _view.MediaPlayer = _player;
     }
 
-    private void DetachView()
+    private void DetachView(long generation)
     {
         if (_view.IsDisposed)
             return;
         if (_view.InvokeRequired)
-            _view.BeginInvoke(DetachViewOnUiThread);
+            _view.BeginInvoke(() => DetachViewOnUiThread(generation));
         else
-            DetachViewOnUiThread();
+            DetachViewOnUiThread(generation);
     }
 
-    private void DetachViewOnUiThread()
+    private void DetachViewOnUiThread(long generation)
     {
-        if (!_view.IsDisposed)
+        // 迟到的 detach 不得摘掉新一轮播放已重新挂载的 view（否则画面变黑）。
+        if (!_view.IsDisposed && generation == Volatile.Read(ref _playGeneration))
             _view.MediaPlayer = null;
     }
 
@@ -247,7 +254,7 @@ public sealed class PlayerService : IDisposable
             return;
         var generation = Interlocked.Increment(ref _playGeneration);
         UpdateTracker(t => t.Stop());
-        DetachView();
+        DetachView(generation);
         _ = Task.Run(() =>
         {
             // 若期间已开始新的播放，本次 Stop 必须失效，不能停掉新频道。

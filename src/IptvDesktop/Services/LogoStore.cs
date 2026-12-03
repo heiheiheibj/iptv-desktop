@@ -82,9 +82,45 @@ public static class LogoStore
     /// <summary>重新扫描种子目录索引（发布包升级或目录中新增文件时调用）。</summary>
     public static void RefreshSeedNames() => Volatile.Write(ref _seedNames, LoadSeedNames());
 
+    /// <summary>用户缓存目录的文件名索引：Exists 每次扫描上万 URL，逐个 File.Exists stat 太重，改为内存查询。</summary>
+    private static readonly object _cacheNamesLock = new();
+    private static HashSet<string> _cacheNames = LoadCacheNames();
+
+    private static HashSet<string> LoadCacheNames()
+    {
+        try
+        {
+            return Directory.Exists(DirectoryPath)
+                ? Directory.GetFiles(DirectoryPath, "*.img")
+                    .Select(p => Path.GetFileName(p)!)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase)
+                : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    /// <summary>本进程成功落盘一个台标文件后登记索引（台标文件不会被删除，索引无需失效逻辑）。</summary>
+    private static void RememberCachedFile(string path)
+    {
+        var name = Path.GetFileName(path);
+        lock (_cacheNamesLock)
+            _cacheNames.Add(name);
+    }
+
     /// <summary>仅判断台标是否已可用（用户缓存或发布包种子，均不做解码），可在 UI 线程安全调用。</summary>
     public static bool Exists(string url)
-        => File.Exists(PathFor(url)) || Volatile.Read(ref _seedNames).Contains(HashName(url));
+    {
+        var name = HashName(url);
+        lock (_cacheNamesLock)
+        {
+            if (_cacheNames.Contains(name))
+                return true;
+        }
+        return Volatile.Read(ref _seedNames).Contains(name);
+    }
 
     private static HashSet<string> LoadSeedNames()
     {
@@ -160,7 +196,10 @@ public static class LogoStore
         try
         {
             if (!File.Exists(cachePath))
+            {
                 File.Copy(seedPath, cachePath, overwrite: false);
+                RememberCachedFile(cachePath);
+            }
         }
         catch
         {
@@ -191,6 +230,7 @@ public static class LogoStore
             var tmp = path + ".tmp";
             File.WriteAllBytes(tmp, normalized);
             File.Move(tmp, path, overwrite: true);
+            RememberCachedFile(path);
         }
         catch
         {
@@ -233,6 +273,7 @@ public static class LogoStore
             var tmp = path + ".tmp";
             File.WriteAllBytes(tmp, outStream.ToArray());
             File.Move(tmp, path, overwrite: true);
+            RememberCachedFile(path);
         }
         catch
         {

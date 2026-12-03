@@ -53,6 +53,12 @@ public sealed class ThemePalette
     public Color PlayerBorder { get; set; }
     public Color PlayerText { get; set; }
     public Color PlayerMuted { get; set; }
+    /// <summary>播放器故障 OSD（致命）底色/文字色，带半透明。</summary>
+    public Color PlayerFaultBackground { get; set; }
+    public Color PlayerFaultForeground { get; set; }
+    /// <summary>播放器故障 OSD（非致命）底色/文字色，带半透明。</summary>
+    public Color PlayerWarnBackground { get; set; }
+    public Color PlayerWarnForeground { get; set; }
 
     public Color[] BadgePalette { get; set; } = [];
 
@@ -99,6 +105,10 @@ public sealed class ThemePalette
         PlayerBorder = other.PlayerBorder;
         PlayerText = other.PlayerText;
         PlayerMuted = other.PlayerMuted;
+        PlayerFaultBackground = other.PlayerFaultBackground;
+        PlayerFaultForeground = other.PlayerFaultForeground;
+        PlayerWarnBackground = other.PlayerWarnBackground;
+        PlayerWarnForeground = other.PlayerWarnForeground;
         BadgePalette = (Color[])other.BadgePalette.Clone();
     }
 }
@@ -158,6 +168,10 @@ public static class Theme
     public static Color PlayerBorder => _current.PlayerBorder;
     public static Color PlayerText => _current.PlayerText;
     public static Color PlayerMuted => _current.PlayerMuted;
+    public static Color PlayerFaultBackground => _current.PlayerFaultBackground;
+    public static Color PlayerFaultForeground => _current.PlayerFaultForeground;
+    public static Color PlayerWarnBackground => _current.PlayerWarnBackground;
+    public static Color PlayerWarnForeground => _current.PlayerWarnForeground;
     public static Color[] BadgePalette => _current.BadgePalette;
 
     /// <summary>当前主题的背景图（懒加载，文件缺失时返回 null）。</summary>
@@ -275,6 +289,10 @@ public static class Theme
             case "playerborder": p.PlayerBorder = color; break;
             case "playertext": p.PlayerText = color; break;
             case "playermuted": p.PlayerMuted = color; break;
+            case "playerfaultbg": p.PlayerFaultBackground = color; break;
+            case "playerfaultfg": p.PlayerFaultForeground = color; break;
+            case "playerwarnbg": p.PlayerWarnBackground = color; break;
+            case "playerwarnfg": p.PlayerWarnForeground = color; break;
         }
     }
 
@@ -353,6 +371,10 @@ public static class Theme
         PlayerBorder = Color.FromArgb(38, 49, 68),
         PlayerText = Color.FromArgb(248, 250, 252),
         PlayerMuted = Color.FromArgb(148, 163, 184),
+        PlayerFaultBackground = Color.FromArgb(228, 127, 29, 29),
+        PlayerFaultForeground = Color.FromArgb(254, 226, 226),
+        PlayerWarnBackground = Color.FromArgb(228, 120, 53, 15),
+        PlayerWarnForeground = Color.FromArgb(254, 243, 199),
         BadgePalette =
         [
             Color.FromArgb(37, 99, 235), Color.FromArgb(14, 165, 233),
@@ -403,6 +425,10 @@ public static class Theme
         PlayerBorder = Color.FromArgb(38, 49, 68),
         PlayerText = Color.FromArgb(248, 250, 252),
         PlayerMuted = Color.FromArgb(148, 163, 184),
+        PlayerFaultBackground = Color.FromArgb(228, 127, 29, 29),
+        PlayerFaultForeground = Color.FromArgb(254, 226, 226),
+        PlayerWarnBackground = Color.FromArgb(228, 120, 53, 15),
+        PlayerWarnForeground = Color.FromArgb(254, 243, 199),
         BadgePalette =
         [
             Color.FromArgb(96, 165, 250), Color.FromArgb(56, 189, 248),
@@ -453,6 +479,10 @@ public static class Theme
         PlayerBorder = Color.FromArgb(38, 38, 38),
         PlayerText = Color.FromArgb(248, 250, 252),
         PlayerMuted = Color.FromArgb(148, 163, 184),
+        PlayerFaultBackground = Color.FromArgb(228, 127, 29, 29),
+        PlayerFaultForeground = Color.FromArgb(254, 226, 226),
+        PlayerWarnBackground = Color.FromArgb(228, 120, 53, 15),
+        PlayerWarnForeground = Color.FromArgb(254, 243, 199),
         BadgePalette =
         [
             Color.FromArgb(96, 165, 250), Color.FromArgb(56, 189, 248),

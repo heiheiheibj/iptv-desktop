@@ -66,7 +66,7 @@ public sealed class PlayerPanel : UserControl
         _idleStage.BringToFront();
 
         _overlay.Dock = DockStyle.Fill;
-        _overlay.BackColor = Color.FromArgb(205, 10, 15, 28);
+        _overlay.BackColor = Color.FromArgb(205, Theme.Player);
         _overlay.Visible = false;
         _status.Dock = DockStyle.Fill;
         _status.TextAlign = ContentAlignment.MiddleCenter;
@@ -77,7 +77,7 @@ public sealed class PlayerPanel : UserControl
 
         _osd.Dock = DockStyle.Bottom;
         _osd.Height = 34;
-        _osd.BackColor = Color.FromArgb(215, 15, 23, 42);
+        _osd.BackColor = Color.FromArgb(215, Theme.PlayerElevated);
         _osd.ForeColor = Theme.PlayerText;
         _osd.Font = Theme.Font(9.5f, FontStyle.Bold);
         _osd.TextAlign = ContentAlignment.MiddleCenter;
@@ -310,7 +310,7 @@ public sealed class PlayerPanel : UserControl
     /// <summary>显示 OSD 提示，默认 3.6 秒后自动隐藏；若全屏且存在故障则恢复故障提示。</summary>
     public void ShowOsd(string text, int durationMs = 3600)
     {
-        _osd.BackColor = Color.FromArgb(215, 15, 23, 42);
+        _osd.BackColor = Color.FromArgb(215, Theme.PlayerElevated);
         _osd.ForeColor = Theme.PlayerText;
         _osd.Text = text;
         _osd.Visible = true;
@@ -351,14 +351,14 @@ public sealed class PlayerPanel : UserControl
 
         if (_faultIsFatal)
         {
-            _osd.BackColor = Color.FromArgb(228, 127, 29, 29);
-            _osd.ForeColor = Color.FromArgb(254, 226, 226);
+            _osd.BackColor = Theme.PlayerFaultBackground;
+            _osd.ForeColor = Theme.PlayerFaultForeground;
             _osd.Text = $"✕ {_faultText}";
         }
         else
         {
-            _osd.BackColor = Color.FromArgb(228, 120, 53, 15);
-            _osd.ForeColor = Color.FromArgb(254, 243, 199);
+            _osd.BackColor = Theme.PlayerWarnBackground;
+            _osd.ForeColor = Theme.PlayerWarnForeground;
             _osd.Text = $"⚠ {_faultText}";
         }
         _osd.Visible = true;

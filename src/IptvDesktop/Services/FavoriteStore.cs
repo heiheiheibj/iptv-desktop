@@ -4,6 +4,7 @@ namespace IptvDesktop.Services;
 public sealed class FavoriteStore
 {
     private const string FileName = "favorites.json";
+    private readonly string _fileName;
 
     private sealed class FavoriteFile
     {
@@ -12,9 +13,11 @@ public sealed class FavoriteStore
 
     public HashSet<string> Ids { get; }
 
-    public FavoriteStore()
+    /// <param name="fileName">缓存文件名（测试可注入隔离文件，默认 favorites.json）。</param>
+    public FavoriteStore(string? fileName = null)
     {
-        var loaded = CacheStore.ReadJson<FavoriteFile>(FileName);
+        _fileName = fileName ?? FileName;
+        var loaded = CacheStore.ReadJson<FavoriteFile>(_fileName);
         Ids = loaded?.Ids is { } ids
             ? new HashSet<string>(ids, StringComparer.OrdinalIgnoreCase)
             : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -34,7 +37,7 @@ public sealed class FavoriteStore
         return added;
     }
 
-    public void Save() => CacheStore.WriteJson(FileName, new FavoriteFile
+    public void Save() => CacheStore.WriteJson(_fileName, new FavoriteFile
     {
         Ids = new HashSet<string>(Ids, StringComparer.OrdinalIgnoreCase)
     });

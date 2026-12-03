@@ -22,13 +22,21 @@ internal static class Program
         Application.SetDefaultFont(new Font(fontName, 9F));
 
         Application.ThreadException += (_, e) =>
+        {
+            AppLog.Error("UI 线程未处理异常", e.Exception);
             MessageBox.Show(e.Exception.Message, "IPTV 播放器", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        };
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
         {
             if (e.ExceptionObject is Exception ex)
+            {
+                AppLog.Error("未处理异常（进程即将终止）", ex);
                 MessageBox.Show(ex.Message, "IPTV 播放器", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
         };
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => AppLog.Info("进程退出");
 
+        AppLog.Info($"启动：{AppContext.BaseDirectory}");
         Application.Run(new MainForm());
     }
 }
