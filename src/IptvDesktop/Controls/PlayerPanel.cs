@@ -231,8 +231,14 @@ public sealed class PlayerPanel : UserControl
         }
     }
 
+    private Channel? _playingChannel;
+    private string? _epgText;
+    private readonly ToolTip _epgTooltip = new() { ShowAlways = true };
+
     public void SetNowPlaying(Channel? channel)
     {
+        _playingChannel = channel;
+        _epgText = null;
         if (channel is null)
         {
             _isPlaying = false;
@@ -250,12 +256,35 @@ public sealed class PlayerPanel : UserControl
         else
         {
             _isPlaying = true;
-            _nowPlaying.Text = $"正在播放：{channel.Name}  ·  {channel.CountryDisplay}";
+            RefreshNowPlayingText();
             _nowPlaying.ForeColor = Theme.PlayerText;
             _btnStop.Visible = true;
             View.Visible = true;
             _idleStage.Visible = false;
         }
+        _nowPlaying.Invalidate();
+    }
+
+    private void RefreshNowPlayingText()
+    {
+        if (_playingChannel is null)
+            return;
+        var baseText = $"正在播放：{_playingChannel.Name}  ·  {_playingChannel.CountryDisplay}";
+        _nowPlaying.Text = string.IsNullOrEmpty(_epgText) ? baseText : $"{baseText}  ·  {_epgText}";
+    }
+
+    /// <summary>设置当前/下一节目信息（由 EPG 服务异步回填）。</summary>
+    public void SetEpg(string? current, string? next, string? description = null)
+    {
+        if (_playingChannel is null || IsDisposed)
+            return;
+        _epgText = string.IsNullOrWhiteSpace(current)
+            ? null
+            : string.IsNullOrWhiteSpace(next)
+                ? $"当前：{current}"
+                : $"当前：{current}  ·  下一：{next}";
+        _epgTooltip.SetToolTip(_nowPlaying, description ?? _epgText ?? string.Empty);
+        RefreshNowPlayingText();
         _nowPlaying.Invalidate();
     }
 
@@ -397,7 +426,34 @@ public sealed class PlayerPanel : UserControl
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             Cursor = Cursors.Hand;
             BackColor = Theme.PlayerElevated;
+            TabStop = true;
+            AccessibleName = "音量";
+            AccessibleRole = AccessibleRole.Slider;
         }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            var step = (e.Modifiers & Keys.Shift) != 0 ? 10 : 5;
+            switch (e.KeyCode)
+            {
+                case Keys.Left:
+                case Keys.Down:
+                    Value -= step; e.Handled = true; break;
+                case Keys.Right:
+                case Keys.Up:
+                    Value += step; e.Handled = true; break;
+                case Keys.Home:
+                    Value = Minimum; e.Handled = true; break;
+                case Keys.End:
+                    Value = Maximum; e.Handled = true; break;
+            }
+            if (e.Handled)
+                Invalidate();
+        }
+
+        protected override void OnEnter(EventArgs e) { base.OnEnter(e); Invalidate(); }
+        protected override void OnLeave(EventArgs e) { base.OnLeave(e); Invalidate(); }
 
         protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hovered = true; Invalidate(); }
         protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hovered = false; Invalidate(); }

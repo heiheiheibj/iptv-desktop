@@ -33,8 +33,9 @@ public sealed class ChannelGrid : DataGridView
     public event EventHandler? ShowAllRequested;
     public event EventHandler? RetryRequested;
     public event EventHandler<Channel>? FavoriteToggleRequested;
+    public event EventHandler<Channel>? ChannelDetailsRequested;
 
-    protected override bool ShowFocusCues => false;
+    protected override bool ShowFocusCues => true;
 
     public Func<Channel, CheckResult?>? ResultProvider { get; set; }
     public Func<Channel, bool>? FavoriteProvider { get; set; }
@@ -121,6 +122,11 @@ public sealed class ChannelGrid : DataGridView
                     : "加入收藏";
         };
         _menu.Items.Add(new ToolStripSeparator());
+        _menu.Items.Add("频道详情…", null, (_, _) =>
+        {
+            if (CurrentChannel() is { } ch)
+                ChannelDetailsRequested?.Invoke(this, ch);
+        });
         _menu.Items.Add("复制播放地址", null, (_, _) => CopyCurrent("url"));
         _menu.Items.Add("复制频道名称", null, (_, _) => CopyCurrent("name"));
         _menu.Items.Add("用浏览器打开", null, (_, _) => OpenCurrentInBrowser());
@@ -174,6 +180,8 @@ public sealed class ChannelGrid : DataGridView
     /// <summary>只重绘状态/延迟两列（UI 线程调用），避免整网格重绘。</summary>
     public void InvalidateStatusColumns()
     {
+        _paintRowIndex = -1;
+        _paintRowChannel = null;
         if (IsDisposed || !IsHandleCreated)
             return;
         foreach (var name in new[] { "Status", "Latency" })
@@ -193,7 +201,7 @@ public sealed class ChannelGrid : DataGridView
     public void SelectChannel(Channel channel)
     {
         var index = _rows.FindIndex(c => ReferenceEquals(c, channel) ||
-            (!string.IsNullOrEmpty(c.Id) && c.Id.Equals(channel.Id, StringComparison.OrdinalIgnoreCase)));
+            (c.Key.Equals(channel.Key, StringComparison.OrdinalIgnoreCase)));
         if (index < 0 || index >= RowCount)
             return;
         CurrentCell = Rows[index].Cells[0];
@@ -258,6 +266,10 @@ public sealed class ChannelGrid : DataGridView
     }
 
     private int _paintErrorCount;
+    private int _paintRowIndex = -1;
+    private Channel? _paintRowChannel;
+    private CheckResult? _paintRowResult;
+    private bool _paintRowFavorite;
 
     protected override void OnCellPainting(DataGridViewCellPaintingEventArgs e)
     {
@@ -341,9 +353,16 @@ public sealed class ChannelGrid : DataGridView
         }
 
         var channel = _rows[e.RowIndex];
-        // 同一行只查一次检测结果/收藏状态，供 Status、Latency、Name 三列复用。
-        var rowResult = ResultProvider?.Invoke(channel);
-        var favorite = FavoriteProvider?.Invoke(channel) is true;
+        // 绘制是逐单元格调用：按行缓存，整行只查一次检测结果/收藏状态。
+        if (_paintRowIndex != e.RowIndex || !ReferenceEquals(_paintRowChannel, channel))
+        {
+            _paintRowIndex = e.RowIndex;
+            _paintRowChannel = channel;
+            _paintRowResult = ResultProvider?.Invoke(channel);
+            _paintRowFavorite = FavoriteProvider?.Invoke(channel) is true;
+        }
+        var rowResult = _paintRowResult;
+        var favorite = _paintRowFavorite;
         var selected = (e.State & DataGridViewElementStates.Selected) != 0;
         var hovered = e.RowIndex == _hoveredRowIndex;
         var rowBg = selected ? Theme.SelectionBg : hovered ? Theme.SurfaceHover : Theme.Surface;

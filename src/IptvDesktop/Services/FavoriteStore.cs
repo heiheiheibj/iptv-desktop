@@ -38,4 +38,22 @@ public sealed class FavoriteStore
     {
         Ids = new HashSet<string>(Ids, StringComparer.OrdinalIgnoreCase)
     });
+
+    /// <summary>导出收藏（每行一个稳定键）；带 url: 前缀的是无 tvg-id 频道。</summary>
+    public string Export() => string.Join(Environment.NewLine, Ids.OrderBy(x => x, StringComparer.OrdinalIgnoreCase));
+
+    /// <summary>导入收藏，与现有集合合并；返回新增数量。</summary>
+    public int Import(string text)
+    {
+        var added = 0;
+        foreach (var line in text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var key = line.Trim();
+            if (key.Length > 0 && Ids.Add(key))
+                added++;
+        }
+        if (added > 0)
+            Save();
+        return added;
+    }
 }

@@ -12,6 +12,11 @@ public sealed class Channel
     private string[]? _cachedTranslatedCategories;
 
     public string Id { get; set; } = string.Empty;
+
+    /// <summary>缓存/收藏/测活使用的稳定键：tvg-id 为空时回退 URL，避免无 ID 频道共用一个键。</summary>
+    [JsonIgnore]
+    public string Key => string.IsNullOrWhiteSpace(Id) ? "url:" + Url.Trim() : Id.Trim();
+
     public string Name { get; set; } = string.Empty;
     public string RawName { get; set; } = string.Empty;
     public string? Logo { get; set; }

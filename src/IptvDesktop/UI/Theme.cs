@@ -258,9 +258,11 @@ public static class Theme
             case "online": p.Online = color; break;
             case "onlinebg": p.OnlineBg = color; break;
             case "onlinetext": p.OnlineText = color; break;
+            case "onlinehover": p.OnlineHover = color; break;
             case "error": p.Error = color; break;
             case "errorbg": p.ErrorBg = color; break;
             case "errortext": p.ErrorText = color; break;
+            case "errorhover": p.ErrorHover = color; break;
             case "warning": p.Warning = color; break;
             case "warningbg": p.WarningBg = color; break;
             case "warningtext": p.WarningText = color; break;

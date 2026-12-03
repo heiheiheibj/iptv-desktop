@@ -202,6 +202,39 @@ public sealed class FilterPanel : UserControl
         }
     }
 
+    /// <summary>统计卡片点击后回填筛选：清空其它项，仅选中指定维度值。</summary>
+    public void ApplyStatisticsFilter(string dimension, string value)
+    {
+        var list = dimension switch
+        {
+            "country" => _countries,
+            "category" => _categories,
+            "language" => _languages,
+            _ => null
+        };
+        if (list is null)
+            return;
+        _suppressEvents = true;
+        try
+        {
+            foreach (var target in new[] { _countries, _categories, _languages })
+            {
+                for (var i = 0; i < target.Items.Count; i++)
+                    target.SetItemChecked(i, false);
+            }
+            var index = FindItemIndex(list, value);
+            if (index >= 0)
+                list.SetItemChecked(index, true);
+            _search.Clear();
+            SetStatusFilter("全部", notify: false);
+        }
+        finally
+        {
+            _suppressEvents = false;
+        }
+        ScheduleChange();
+    }
+
     /// <summary>聚焦搜索框（Ctrl+F）。</summary>
     public void FocusSearch()
     {
@@ -513,6 +546,11 @@ public sealed class FilterPanel : UserControl
 
     private static void Fill(CheckedListBox list, IEnumerable<string> values)
     {
+        // 片源更新后保留用户已有勾选（仅剔除选项中已消失的项），避免筛选被静默重置。
+        var previous = list.CheckedIndices.Cast<int>()
+            .Select(i => list.Items[i].ToString())
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
         var items = values.Where(v => !string.IsNullOrWhiteSpace(v))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(v => v, StringComparer.OrdinalIgnoreCase)
@@ -521,6 +559,11 @@ public sealed class FilterPanel : UserControl
         list.BeginUpdate();
         list.Items.Clear();
         list.Items.AddRange(items);
+        for (var i = 0; i < items.Length; i++)
+        {
+            if (previous.Contains(items[i].ToString() ?? string.Empty))
+                list.SetItemChecked(i, true);
+        }
         list.EndUpdate();
     }
 

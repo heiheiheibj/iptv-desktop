@@ -57,6 +57,28 @@ public sealed class CatalogService
     public Task<Catalog?> LoadCachedAsync(CancellationToken cancellationToken = default) =>
         Task.Run(LoadCached, cancellationToken);
 
+    private const string HistoryFile = "catalog-history.json";
+
+    public sealed record CatalogChange(DateTimeOffset AtUtc, int Added, int Removed, int Total);
+
+    private sealed class CatalogHistory
+    {
+        public List<CatalogChange> Changes { get; set; } = new();
+    }
+
+    /// <summary>记录片源变更历史（最多 60 条）。</summary>
+    public void RecordChange(int added, int removed, int total)
+    {
+        var history = CacheStore.ReadJson<CatalogHistory>(HistoryFile) ?? new CatalogHistory();
+        history.Changes.Add(new CatalogChange(DateTimeOffset.UtcNow, added, removed, total));
+        if (history.Changes.Count > 60)
+            history.Changes.RemoveRange(0, history.Changes.Count - 60);
+        CacheStore.WriteJson(HistoryFile, history);
+    }
+
+    public IReadOnlyList<CatalogChange> ReadHistory() =>
+        (CacheStore.ReadJson<CatalogHistory>(HistoryFile)?.Changes ?? new List<CatalogChange>()).AsReadOnly();
+
     public async Task<Catalog> LoadAsync(
         string sourceUrl,
         IProgress<string>? progress = null,
@@ -122,6 +144,7 @@ public sealed class CatalogService
 
                 CacheStore.WriteJson(CatalogFile, result);
                 CacheStore.WriteText(SummaryFile, summary.ToReadableText());
+                RecordChange(added, removed, channels.Count);
                 progress?.Report($"片源更新完成：新增 {added}，移除 {removed}，现有 {channels.Count} 个频道（跳过 {parsed.SkippedLines} 行）");
                 return result;
             }, token).ConfigureAwait(false);
@@ -211,8 +234,7 @@ public sealed class CatalogService
         return summary;
     }
 
-    private static string ChannelKey(Channel channel) =>
-        string.IsNullOrWhiteSpace(channel.Id) ? channel.Url.Trim() : channel.Id.Trim();
+    private static string ChannelKey(Channel channel) => channel.Key;
 
     private static string BuildSearchBlob(Channel channel) => string.Join("\n",
         channel.Name, channel.RawName, channel.Id, channel.Country, channel.CountryCode,

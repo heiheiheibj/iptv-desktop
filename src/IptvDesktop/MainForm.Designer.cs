@@ -321,7 +321,24 @@ public partial class MainForm
             Height = 34;
             Width = TextRenderer.MeasureText(text, Font).Width + 40;
             Margin = new Padding(0, 0, 8, 0);
+            TabStop = true;
+            AccessibleName = text;
+            AccessibleRole = AccessibleRole.PushButton;
         }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (Enabled && e.KeyCode is Keys.Enter or Keys.Space)
+            {
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                OnClick(EventArgs.Empty);
+            }
+        }
+
+        protected override void OnEnter(EventArgs e) { base.OnEnter(e); Invalidate(); }
+        protected override void OnLeave(EventArgs e) { base.OnLeave(e); Invalidate(); }
 
         protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hovered = true; Invalidate(); }
         protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hovered = false; _pressed = false; Invalidate(); }
@@ -351,6 +368,11 @@ public partial class MainForm
             g.FillPath(bgBrush, path);
             if (_bg != Theme.Online || !Enabled)
                 g.DrawPath(pen, path);
+            if (Focused && Enabled)
+            {
+                using var focusPen = new Pen(Theme.Primary, 2f);
+                g.DrawPath(focusPen, path);
+            }
 
             AppAssets.DrawIcon(g, _icon, new RectangleF(11, (Height - 14) / 2f, 14, 14), fg, 1.7f);
             var textRect = new Rectangle(29, 0, Math.Max(0, Width - 35), Height);

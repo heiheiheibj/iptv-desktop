@@ -41,7 +41,8 @@ public sealed class ChannelChecker
         int timeoutMs,
         ConcurrentDictionary<string, CheckResult>? liveResults,
         IProgress<CheckProgress>? progress = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        TimeSpan? freshTtl = null)
     {
         var results = liveResults ?? new ConcurrentDictionary<string, CheckResult>(StringComparer.OrdinalIgnoreCase);
         if (liveResults is null)
@@ -54,11 +55,17 @@ public sealed class ChannelChecker
         var targets = offline
             ? channels.Where(c => !IsRemoteHttpTarget(c.Url)).ToArray()
             : channels;
-        var total = channels.Count;
-
-        if (targets.Count == 0)
+        if (freshTtl is { } ttl)
         {
-            progress?.Report(new CheckProgress(total, total, results.Values.Count(r => r.IsOnline)));
+            // 增量模式：近期检测过的结果直接复用，只检测过期/未检测的频道。
+            targets = targets.Where(c =>
+                !results.TryGetValue(c.Key, out var cached) || !cached.IsFresh(ttl)).ToArray();
+        }
+        var total = targets.Count;
+
+        if (total == 0)
+        {
+            progress?.Report(new CheckProgress(channels.Count, channels.Count, results.Values.Count(r => r.IsOnline)));
             return new Dictionary<string, CheckResult>(results, StringComparer.OrdinalIgnoreCase);
         }
 
@@ -96,7 +103,7 @@ public sealed class ChannelChecker
                     try
                     {
                         var result = await CheckOneAsync(channel, timeoutMs, ct).ConfigureAwait(false);
-                        results[channel.Id] = result;
+                        results[channel.Key] = result;
                         if (result.IsOnline)
                             Interlocked.Increment(ref online);
                     }
@@ -127,11 +134,15 @@ public sealed class ChannelChecker
         CancellationToken cancellationToken = default)
     {
         var result = await CheckOneAsync(channel, timeoutMs, cancellationToken).ConfigureAwait(false);
-        var merged = new Dictionary<string, CheckResult>(current, StringComparer.OrdinalIgnoreCase)
+        await Task.Run(() =>
         {
-            [channel.Id] = result
-        };
-        await Task.Run(() => SaveResults(merged), CancellationToken.None).ConfigureAwait(false);
+            // 写盘前重读最新结果：并发复检多台时，避免各自基于旧快照互相覆盖。
+            var merged = new Dictionary<string, CheckResult>(LoadCached().Results, StringComparer.OrdinalIgnoreCase);
+            foreach (var pair in current)
+                merged.TryAdd(pair.Key, pair.Value);
+            merged[channel.Key] = result;
+            SaveResults(merged);
+        }, CancellationToken.None).ConfigureAwait(false);
         return result;
     }
 

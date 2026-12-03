@@ -1,0 +1,127 @@
+using System.Globalization;
+using System.IO.Compression;
+using System.Net.Http;
+using System.Text;
+using System.Xml.Linq;
+
+namespace IptvDesktop.Services;
+
+public sealed record EpgProgram(string Title, DateTimeOffset Start, DateTimeOffset End, string? Description);
+
+/// <summary>轻量 XMLTV 读取：按频道 id 索引，给出当前/下一节目。结果进程内缓存 30 分钟。</summary>
+public sealed class EpgService
+{
+    private const int CacheMinutes = 30;
+    private static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(CacheMinutes);
+    private readonly HttpClient _http;
+    private readonly Func<bool> _isOnline;
+    private readonly Dictionary<string, (DateTimeOffset Fetched, Dictionary<string, List<EpgProgram>> Index)> _cache =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _cacheLock = new();
+
+    public EpgService(HttpClient http, Func<bool> isOnline)
+    {
+        _http = http;
+        _isOnline = isOnline;
+    }
+
+    /// <summary>取当前与下一节目；无 EPG 地址、离线或解析失败时返回 null。</summary>
+    public async Task<(EpgProgram? Current, EpgProgram? Next)> GetNowNextAsync(
+        string? epgUrl, string channelId, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(epgUrl) || string.IsNullOrWhiteSpace(channelId) || !_isOnline())
+            return (null, null);
+
+        var index = await GetIndexAsync(epgUrl, cancellationToken).ConfigureAwait(false);
+        if (index is null || !index.TryGetValue(channelId, out var programs) || programs.Count == 0)
+            return (null, null);
+
+        var now = DateTimeOffset.UtcNow;
+        var current = programs.LastOrDefault(p => p.Start <= now && p.End > now);
+        var next = programs.FirstOrDefault(p => p.Start > now);
+        if (current is null && next is null)
+            next = programs.FirstOrDefault(p => p.Start > now.AddDays(-1));
+        return (current, next);
+    }
+
+    private async Task<Dictionary<string, List<EpgProgram>>?> GetIndexAsync(string url, CancellationToken ct)
+    {
+        lock (_cacheLock)
+        {
+            if (_cache.TryGetValue(url, out var cached) && DateTimeOffset.UtcNow - cached.Fetched <= CacheTtl)
+                return cached.Index;
+        }
+
+        if (!_isOnline())
+            return null;
+
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            request.Headers.TryAddWithoutValidation("User-Agent", "IptvDesktop/1.0");
+            request.Headers.TryAddWithoutValidation("Accept-Encoding", "gzip");
+            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
+                .ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+
+            await using var raw = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            var isGzip = string.Equals(response.Content.Headers.ContentEncoding.FirstOrDefault(), "gzip",
+                StringComparison.OrdinalIgnoreCase);
+            await using var stream = isGzip ? new GZipStream(raw, CompressionMode.Decompress) : raw;
+            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            var doc = XDocument.Parse(await reader.ReadToEndAsync().ConfigureAwait(false));
+
+            var index = new Dictionary<string, List<EpgProgram>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var node in doc.Descendants("programme"))
+            {
+                var id = (string?)node.Attribute("channel");
+                var start = ParseXmltvDate((string?)node.Attribute("start"));
+                if (string.IsNullOrWhiteSpace(id) || start is null)
+                    continue;
+                var end = ParseXmltvDate((string?)node.Attribute("stop")) ?? start.Value.AddHours(1);
+                var title = node.Element("title")?.Value.Trim();
+                if (string.IsNullOrWhiteSpace(title))
+                    continue;
+                var desc = node.Element("desc")?.Value.Trim();
+                if (!index.TryGetValue(id, out var list))
+                    index[id] = list = new List<EpgProgram>();
+                list.Add(new EpgProgram(title, start.Value, end, desc));
+            }
+            foreach (var list in index.Values)
+                list.Sort((a, b) => a.Start.CompareTo(b.Start));
+
+            lock (_cacheLock)
+                _cache[url] = (DateTimeOffset.UtcNow, index);
+            return index;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static DateTimeOffset? ParseXmltvDate(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
+        var match = System.Text.RegularExpressions.Regex.Match(
+            value, @"^\s*(\d{14})\s*([+-]\d{4})?");
+        if (!match.Success)
+            return DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsed)
+                ? parsed : null;
+
+        if (!DateTime.TryParseExact(match.Groups[1].Value, "yyyyMMddHHmmss",
+                CultureInfo.InvariantCulture, DateTimeStyles.None, out var local))
+            return null;
+        var offset = TimeSpan.Zero;
+        if (match.Groups[2].Success)
+        {
+            var raw = match.Groups[2].Value; // +0800 / -0500
+            var sign = raw[0] == '-' ? -1 : 1;
+            if (int.TryParse(raw.AsSpan(1, 2), out var hours) && int.TryParse(raw.AsSpan(3, 2), out var minutes))
+                offset = new TimeSpan(sign * hours, sign * minutes, 0);
+        }
+        return new DateTimeOffset(local, offset).ToUniversalTime();
+    }
+}

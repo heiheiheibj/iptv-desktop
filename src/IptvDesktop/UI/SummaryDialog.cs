@@ -7,6 +7,9 @@ namespace IptvDesktop.UI;
 
 public sealed class SummaryDialog : Form
 {
+    /// <summary>统计卡片点击回调：维度（country/category/language）+ 值；为 null 表示不启用导航。</summary>
+    public Action<string, string>? OnNavigate { get; init; }
+
     public SummaryDialog(Catalog? catalog, string fullText)
     {
         Text = "频道分类统计";
@@ -42,9 +45,12 @@ public sealed class SummaryDialog : Form
 
         var summary = catalog?.Summary;
         cards.Controls.Add(StatCard("频道总数", (catalog?.Channels.Count ?? summary?.Total ?? 0).ToString("N0"), Theme.Primary), 0, 0);
-        cards.Controls.Add(StatCard("国家 / 地区", (summary?.ByCountry.Count ?? 0).ToString("N0"), Theme.Accent), 1, 0);
-        cards.Controls.Add(StatCard("频道分类", (summary?.ByCategory.Count ?? 0).ToString("N0"), Theme.Online), 2, 0);
-        cards.Controls.Add(StatCard("语言种类", (summary?.ByLanguage.Count ?? 0).ToString("N0"), Theme.Warning), 3, 0);
+        cards.Controls.Add(StatCard("国家 / 地区", (summary?.ByCountry.Count ?? 0).ToString("N0"), Theme.Accent,
+            OnNavigate is null ? null : () => NavigateTop(summary?.ByCountry, "country")), 1, 0);
+        cards.Controls.Add(StatCard("频道分类", (summary?.ByCategory.Count ?? 0).ToString("N0"), Theme.Online,
+            OnNavigate is null ? null : () => NavigateTop(summary?.ByCategory, "category")), 2, 0);
+        cards.Controls.Add(StatCard("语言种类", (summary?.ByLanguage.Count ?? 0).ToString("N0"), Theme.Warning,
+            OnNavigate is null ? null : () => NavigateTop(summary?.ByLanguage, "language")), 3, 0);
 
         var boxHost = new Panel
         {
@@ -116,7 +122,16 @@ public sealed class SummaryDialog : Form
         Theme.ApplyWindowChrome(this);
     }
 
-    private static Panel StatCard(string label, string value, Color accent)
+    private void NavigateTop(Dictionary<string, int>? values, string dimension)
+    {
+        if (values is null || values.Count == 0 || OnNavigate is null)
+            return;
+        var top = values.OrderByDescending(p => p.Value).First().Key;
+        OnNavigate(dimension, top);
+        Close();
+    }
+
+    private static Panel StatCard(string label, string value, Color accent, Action? onClick = null)
     {
         var card = new Panel
         {
@@ -156,6 +171,13 @@ public sealed class SummaryDialog : Form
         };
         card.Controls.Add(lblTitle);
         card.Controls.Add(lblValue);
+        if (onClick is not null)
+        {
+            card.Cursor = Cursors.Hand;
+            card.Click += (_, _) => onClick();
+            foreach (Control child in card.Controls)
+                child.Click += (_, _) => onClick();
+        }
         return card;
     }
 

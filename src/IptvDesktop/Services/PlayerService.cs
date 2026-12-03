@@ -195,8 +195,9 @@ public sealed class PlayerService : IDisposable
             }
 
             UpdateTracker(t => t.BeginPlay(channel.Name, DateTime.UtcNow));
-            _isSwitching = false;
+            // 必须在 Play() 之后才解除切换标记：否则旧媒体的迟到错误事件会误报成新频道故障。
             _player.Play();
+            _isSwitching = false;
 
             _player.Volume = _volume;
             _player.Mute = _muted;
@@ -244,11 +245,14 @@ public sealed class PlayerService : IDisposable
     {
         if (_player is null || _disposed)
             return;
-        Interlocked.Increment(ref _playGeneration);
+        var generation = Interlocked.Increment(ref _playGeneration);
         UpdateTracker(t => t.Stop());
         DetachView();
         _ = Task.Run(() =>
         {
+            // 若期间已开始新的播放，本次 Stop 必须失效，不能停掉新频道。
+            if (generation != Volatile.Read(ref _playGeneration))
+                return;
             try { _player?.Stop(); } catch { }
         });
     }

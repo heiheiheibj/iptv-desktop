@@ -5,6 +5,7 @@ using System.Drawing.Imaging;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using IptvDesktop.Models;
 
 namespace IptvDesktop.Services;
@@ -23,6 +24,8 @@ public static class LogoStore
     private static readonly string SeedDirectory = Path.Combine(AppContext.BaseDirectory, "logos-seed");
     /// <summary>种子目录下的文件名集合：Exists 每次扫描上万 URL，改为内存查询避免重复文件 stat。</summary>
     private static HashSet<string> _seedNames = LoadSeedNames();
+    /// <summary>进程内下载去重：界面按需加载与后台批量缓存同时命中同一 URL 时只发一次请求。</summary>
+    private static readonly ConcurrentDictionary<string, Lazy<Task<byte[]?>>> InFlightDownloads = new(StringComparer.OrdinalIgnoreCase);
     private static readonly HttpClient Client = new(new SocketsHttpHandler
     {
         PooledConnectionLifetime = TimeSpan.FromMinutes(5),
@@ -325,7 +328,7 @@ public static class LogoStore
 
         try
         {
-            var bytes = await DownloadBytesLimitedAsync(url, cancellationToken).ConfigureAwait(false);
+            var bytes = await FetchOnceAsync(url, cancellationToken).ConfigureAwait(false);
             if (bytes is null || !IsSupportedRasterHeader(bytes))
                 return null;
 
@@ -394,7 +397,7 @@ public static class LogoStore
                     try
                     {
                         ct.ThrowIfCancellationRequested();
-                        var bytes = await DownloadBytesLimitedAsync(url, ct).ConfigureAwait(false);
+                        var bytes = await FetchOnceAsync(url, ct).ConfigureAwait(false);
                         if (bytes is not null && IsSupportedRasterHeader(bytes))
                         {
                             using var stream = new MemoryStream(bytes);
@@ -448,6 +451,32 @@ public static class LogoStore
         }
 
         return saved;
+    }
+
+    /// <summary>进程内 single-flight：同一 URL 的并发下载共享同一请求，取消由首个调用者持有。</summary>
+    private static async Task<byte[]?> FetchOnceAsync(string url, CancellationToken ct)
+    {
+        var created = false;
+        var lazy = InFlightDownloads.GetOrAdd(url, key =>
+        {
+            created = true;
+            return new Lazy<Task<byte[]?>>(
+                () => DownloadBytesLimitedAsync(key, CancellationToken.None),
+                LazyThreadSafetyMode.ExecutionAndPublication);
+        });
+        try
+        {
+            var task = lazy.Value;
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var completed = await Task.WhenAny(task, Task.Delay(Timeout.Infinite, linked.Token)).ConfigureAwait(false);
+            return completed == task ? await task.ConfigureAwait(false) : null;
+        }
+        finally
+        {
+            // 仅创建者负责移除，避免其他等待者提前清理导致重复下载。
+            if (created)
+                InFlightDownloads.TryRemove(url, out _);
+        }
     }
 
     private static async Task<byte[]?> DownloadBytesLimitedAsync(string url, CancellationToken ct)
