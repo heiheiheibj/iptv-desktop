@@ -288,7 +288,8 @@ public partial class MainForm : Form, IMessageFilter
         }
         else
         {
-            await LoadCatalogAsync(forceRefresh: true);
+            // 无缓存首次启动：优先读随包内置的 M3U，不强制联网。
+            await LoadCatalogAsync(forceRefresh: false);
         }
 
         // 首启引导等窗口显示后再弹，避免阻塞 OnLoad 的缓存/播放器初始化。
@@ -923,9 +924,15 @@ public partial class MainForm : Form, IMessageFilter
         }
 
         if (criteria.SortByLatency)
-            return list.OrderBy(c => LatencyRank(results, c)).Take(MaxVisibleRows).ToList();
+            return list.OrderBy(c => LatencyRank(results, c))
+                .ThenBy(c => CountryRank(c)).ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
+                .Take(MaxVisibleRows).ToList();
 
-        return list.Take(MaxVisibleRows).ToList();
+        // 默认顺序：中国大陆 → 中国香港 → 中国台湾 → 中国澳门 → 其它国家（按名称）→ 频道名。
+        return list.OrderBy(c => CountryRank(c))
+            .ThenBy(c => CountryRank(c) == 4 ? c.CountryDisplay : string.Empty, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
+            .Take(MaxVisibleRows).ToList();
     }
 
     private void PlayChannel(Channel channel) => _ = PlayChannelAsync(channel);
@@ -1292,6 +1299,26 @@ public partial class MainForm : Form, IMessageFilter
 
     private static bool Contains(string? source, string query) =>
         !string.IsNullOrEmpty(source) && source.Contains(query, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>国家优先级：中国大陆 → 中国香港 → 中国台湾 → 中国澳门 → 其它按名称。</summary>
+    private static int CountryRank(Channel channel)
+    {
+        var country = channel.Country ?? string.Empty;
+        var code = (channel.CountryCode ?? string.Empty).Trim();
+        if (country.Contains("中国大陆") || code.Equals("CN", StringComparison.OrdinalIgnoreCase) ||
+            code.Equals("CHN", StringComparison.OrdinalIgnoreCase))
+            return 0;
+        if (country.Contains("香港") || code.Equals("HK", StringComparison.OrdinalIgnoreCase) ||
+            code.Equals("HKG", StringComparison.OrdinalIgnoreCase))
+            return 1;
+        if (country.Contains("台湾") || code.Equals("TW", StringComparison.OrdinalIgnoreCase) ||
+            code.Equals("TWN", StringComparison.OrdinalIgnoreCase))
+            return 2;
+        if (country.Contains("澳门") || code.Equals("MO", StringComparison.OrdinalIgnoreCase) ||
+            code.Equals("MAC", StringComparison.OrdinalIgnoreCase))
+            return 3;
+        return 4;
+    }
 
     private static IOrderedEnumerable<Channel> OrderByKey<TKey>(
         IEnumerable<Channel> query, Func<Channel, TKey> key, bool ascending, IComparer<TKey>? comparer = null) =>
