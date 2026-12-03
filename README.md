@@ -7,7 +7,7 @@
 - 内置 `index.m3u` 片源随程序分发，启动时直接读取本地频道列表，**无需联网下载片源**；点击「更新片源」才联网拉最新版。
 - 解析 `tvg-id`、`tvg-logo`、`group-title`、`http-user-agent`、`http-referrer` 与 `#EXTVLCOPT`。
 - 按 **国家 / 地区 + 分类 + 语言 + 关键字** 四维组合筛选；支持搜索防抖与虚拟列表。
-- 多线程并发测活（默认 16，可调 4~64），显示在线状态、HTTP 状态与延迟，支持随时取消。
+- 多线程并发测活（默认 16），显示在线状态、HTTP 状态与延迟，支持随时取消。
 - HEAD 优先、Range GET 回退；结果写入本地缓存，可只看在线、按延迟排序。
 - 双机双击频道（或按 Enter）即在内嵌 VLC 窗口播放；请求头透传给 VLC。
 - 记忆上次关闭时的窗口位置与大小（显示器不在时自动回退默认居中）。
@@ -24,7 +24,6 @@
 - LibVLCSharp + LibVLCSharp.WinForms 内嵌播放；VLC 运行库作为 `vlc/` 文件夹随程序发布。
 - 数据缓存：`System.Text.Json`，位于 `%LOCALAPPDATA%\IptvDesktop\v1\`。
 
-未选 MAUI（只做 Windows，跨端抽象多余）；未选 Go（Windows 原生 UI 与播放器嵌入生态不如 WinForms 成熟）。
 
 可选实时中文字幕功能见 `docs/LiveCaption/用户使用说明.md`：播放器控制栏「字幕」按钮开启，英/日/韩语音经本地 Whisper + Hy-MT3 翻译为简体中文；关闭字幕后原播放不受影响。
 
