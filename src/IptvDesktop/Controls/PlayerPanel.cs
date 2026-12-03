@@ -6,12 +6,13 @@ using IptvDesktop.UI;
 
 namespace IptvDesktop.Controls;
 
-public sealed class PlayerPanel : UserControl
+public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeManaged
 {
     private readonly Panel _stage = new();
     private readonly Panel _idleStage = new();
     private readonly Panel _overlay = new();
     private readonly Panel _controlBar = new();
+    private readonly TableLayoutPanel _controlLayout = new();
     private readonly Label _status = new();
     private readonly Label _nowPlaying = new();
     private readonly Label _volumeLabel = new();
@@ -102,6 +103,52 @@ public sealed class PlayerPanel : UserControl
         };
     }
 
+    public void ApplyTheme(ThemePalette previous, ThemePalette current) => ApplyPlayerTheme();
+
+    /// <summary>
+    /// 播放器区域在所有皮肤下保持深色影院风：直接按当前 Theme.Player* 重新赋值，
+    /// 不走通用值映射（同色值跨角色会映射错位）。
+    /// </summary>
+    private void ApplyPlayerTheme()
+    {
+        BackColor = Theme.Player;
+        _stage.BackColor = Theme.Player;
+        _idleStage.BackColor = Theme.Player;
+        _overlay.BackColor = Color.FromArgb(205, Theme.Player);
+        _status.ForeColor = Theme.PlayerText;
+        if (string.IsNullOrEmpty(_faultText))
+        {
+            _osd.BackColor = Color.FromArgb(215, Theme.PlayerElevated);
+            _osd.ForeColor = Theme.PlayerText;
+        }
+
+        _controlBar.BackColor = Theme.PlayerElevated;
+        _controlLayout.BackColor = Theme.PlayerElevated;
+        _nowPlaying.ForeColor = _isPlaying ? Theme.PlayerText : Theme.PlayerMuted;
+        _volumeLabel.ForeColor = Theme.PlayerMuted;
+
+        ApplyIconButtonTheme(_btnStop);
+        ApplyIconButtonTheme(_btnMute);
+
+        _btnFullscreen.BackColor = Theme.PlayerControl;
+        _btnFullscreen.ForeColor = Theme.PlayerText;
+        _btnFullscreen.FlatAppearance.BorderColor = Theme.PlayerBorder;
+        _btnFullscreen.FlatAppearance.MouseOverBackColor = Theme.PlayerControlHover;
+        _btnFullscreen.FlatAppearance.MouseDownBackColor = Theme.PlayerControlHover;
+
+        _volume.Invalidate();
+        _idleStage.Invalidate();
+        _controlBar.Invalidate(true);
+    }
+
+    private static void ApplyIconButtonTheme(Button btn)
+    {
+        btn.BackColor = Theme.PlayerElevated;
+        btn.ForeColor = Theme.PlayerText;
+        btn.FlatAppearance.MouseOverBackColor = Theme.PlayerControl;
+        btn.FlatAppearance.MouseDownBackColor = Theme.PlayerElevated;
+    }
+
     private void BuildControlBar()
     {
         _controlBar.Dock = DockStyle.Bottom;
@@ -115,19 +162,16 @@ public sealed class PlayerPanel : UserControl
             e.Graphics.DrawLine(pen, 0, 0, _controlBar.Width, 0);
         };
 
-        var layout = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 6,
-            RowCount = 1,
-            BackColor = Theme.PlayerElevated
-        };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); // 0: Now playing
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));  // 1: Stop
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));  // 2: Mute
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 146)); // 3: Volume slider
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 56));  // 4: Volume %
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 78));  // 5: Fullscreen
+        _controlLayout.Dock = DockStyle.Fill;
+        _controlLayout.ColumnCount = 6;
+        _controlLayout.RowCount = 1;
+        _controlLayout.BackColor = Theme.PlayerElevated;
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); // 0: Now playing
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));  // 1: Stop
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));  // 2: Mute
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 146)); // 3: Volume slider
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 56));  // 4: Volume %
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 78));  // 5: Fullscreen
 
         _nowPlaying.Dock = DockStyle.Fill;
         _nowPlaying.ForeColor = Theme.PlayerMuted;
@@ -203,13 +247,13 @@ public sealed class PlayerPanel : UserControl
         };
         _btnFullscreen.Click += (_, _) => FullscreenRequested?.Invoke(this, EventArgs.Empty);
 
-        layout.Controls.Add(_nowPlaying, 0, 0);
-        layout.Controls.Add(_btnStop, 1, 0);
-        layout.Controls.Add(_btnMute, 2, 0);
-        layout.Controls.Add(_volume, 3, 0);
-        layout.Controls.Add(_volumeLabel, 4, 0);
-        layout.Controls.Add(_btnFullscreen, 5, 0);
-        _controlBar.Controls.Add(layout);
+        _controlLayout.Controls.Add(_nowPlaying, 0, 0);
+        _controlLayout.Controls.Add(_btnStop, 1, 0);
+        _controlLayout.Controls.Add(_btnMute, 2, 0);
+        _controlLayout.Controls.Add(_volume, 3, 0);
+        _controlLayout.Controls.Add(_volumeLabel, 4, 0);
+        _controlLayout.Controls.Add(_btnFullscreen, 5, 0);
+        _controlBar.Controls.Add(_controlLayout);
     }
 
     private static void ConfigureIconButton(Button btn, VectorIconKind kind, string tooltip)
