@@ -131,6 +131,15 @@ public static class ChannelListFilter
     private static bool Contains(string? source, string query) =>
         !string.IsNullOrEmpty(source) && source.Contains(query, StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// 测活顺序：中国大陆 → 中国香港 → 中国台湾 → 中国澳门 → 其它国家。
+    /// 「开始检测」按此顺序扫描全部频道，让中国频道的结果先出来。
+    /// </summary>
+    public static List<Channel> OrderForChecking(IEnumerable<Channel> channels) =>
+        channels.OrderBy(CountryRank)
+            .ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
     /// <summary>国家优先级：中国大陆 → 中国香港 → 中国台湾 → 中国澳门 → 其它按名称。</summary>
     public static int CountryRank(Channel channel)
     {

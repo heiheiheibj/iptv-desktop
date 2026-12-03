@@ -103,7 +103,7 @@ public partial class MainForm : Form, IMessageFilter
         _playerPanel.StopRequested += (_, _) => StopPlayback();
 
         _btnRefresh.Click += (_, _) => _ = LoadCatalogAsync(forceRefresh: true);
-        // 普通点击只测过期频道（6 小时 TTL），Shift+点击强制全量重测。
+        // 扫描全部频道（中国优先）；普通点击只测过期频道（6 小时 TTL），Shift+点击强制全量重测。
         _btnCheck.Click += (_, _) =>
             _ = StartCheckAsync(forceAll: (ModifierKeys & Keys.Shift) != 0);
         _btnStop.Click += (_, _) => _checkCts?.Cancel();
@@ -430,7 +430,7 @@ public partial class MainForm : Form, IMessageFilter
 
         if (answer == DialogResult.Yes)
         {
-            _ = StartCheckAsync(allChannels: true);
+            _ = StartCheckAsync();
         }
         else
         {
@@ -768,7 +768,7 @@ public partial class MainForm : Form, IMessageFilter
         SetStatus("网络已恢复，可点击「更新片源」同步最新频道。");
     }
 
-    private async Task StartCheckAsync(bool allChannels = false, bool forceAll = false)
+    private async Task StartCheckAsync(bool forceAll = false)
     {
         if (_catalog is null || !_btnCheck.Enabled)
             return;
@@ -778,10 +778,9 @@ public partial class MainForm : Form, IMessageFilter
             return;
         }
 
-        // 首次引导要求全量扫描：不受当前国家/分类筛选影响；工具栏按钮仍按当前视图检测。
-        var targets = allChannels || _view.Count == 0
-            ? _catalog.Channels.ToList()
-            : _view.ToList();
+        // 「开始检测」扫描全部频道（不受当前筛选影响），中国大陆/港澳台优先、其它国家随后；
+        // 普通点击只测过期/未检测频道，Shift+点击忽略 TTL 强制全部重测。
+        var targets = ChannelListFilter.OrderForChecking(_catalog.Channels);
         if (targets.Count == 0)
         {
             SetStatus("当前没有可检测的频道");
@@ -806,6 +805,7 @@ public partial class MainForm : Form, IMessageFilter
             _grid.InvalidateStatusColumns();
         });
 
+        var startedUtc = DateTimeOffset.UtcNow;
         try
         {
             var checkedResults = await _checker.CheckAsync(
@@ -815,14 +815,15 @@ public partial class MainForm : Form, IMessageFilter
                 liveResults,
                 progress,
                 checkCts.Token,
-                freshTtl: allChannels || forceAll ? null : ChannelChecker.FreshTtl);
+                freshTtl: forceAll ? null : ChannelChecker.FreshTtl);
             if (generation != _checkGeneration)
                 return; // 已被更新的测活取代
             _results = new ConcurrentDictionary<string, CheckResult>(checkedResults, StringComparer.OrdinalIgnoreCase);
 
             await ApplyFilterAsync();
             var online = _results.Values.Count(r => r.IsOnline);
-            SetStatus($"检测完成：{targets.Count:N0} 个频道，在线 {online:N0} 个");
+            var checkedNow = checkedResults.Values.Count(r => r.CheckedAtUtc >= startedUtc);
+            SetStatus($"检测完成：本次检测 {checkedNow:N0} / 全部 {targets.Count:N0} 个频道，在线 {online:N0} 个");
         }
         catch (OperationCanceledException)
         {

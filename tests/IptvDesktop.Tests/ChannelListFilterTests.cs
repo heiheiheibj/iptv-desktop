@@ -67,6 +67,24 @@ public class ChannelListFilterTests
     }
 
     [Fact]
+    public void OrderForChecking_PutsChinaRegionsFirst()
+    {
+        var channels = new[]
+        {
+            Channel("US-1", "us1", "美国", "US"),
+            Channel("MO-1", "mo1", "中国澳门", "MO"),
+            Channel("TW-1", "tw1", "中国台湾", "TW"),
+            Channel("CN-2", "cn2", "中国大陆", "CN"),
+            Channel("HK-1", "hk1", "中国香港", "HK"),
+            Channel("CN-1", "cn1", "中国大陆", "CN")
+        };
+
+        var result = ChannelListFilter.OrderForChecking(channels);
+
+        Assert.Equal(new[] { "cn1", "cn2", "hk1", "tw1", "mo1", "us1" }, result.Select(c => c.Id));
+    }
+
+    [Fact]
     public void FilterAndSort_CountryCategoryLanguageAndQuery_Combined()
     {
         var c1 = Channel("央视新闻", "cctv", "中国大陆", "CN", new[] { "News" }, "中文");
