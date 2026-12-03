@@ -18,6 +18,7 @@ public partial class MainForm : Form, IMessageFilter
     }
 
     private const int WmKeyDown = 0x0100;
+    private const int WmSysKeyDown = 0x0104; // Alt 组合键走系统按键消息
     /// <summary>左侧筛选面板默认分隔位置（像素）。</summary>
     private const int LeftPaneSplitterDistance = 284;
     /// <summary>播放器区域默认占下方内容区的高度比例。</summary>
@@ -248,13 +249,25 @@ public partial class MainForm : Form, IMessageFilter
     /// 全局键盘过滤：全屏时视频由 VLC 原生子窗口渲染并持有焦点，
     /// 按键不经过 WinForms 控件事件，必须在消息分发前拦截。
     /// 常规窗口下只全局接管 PgUp/PgDn 换台（输入控件内不拦截）。
+    /// Enter 组合键在此统一处理：Alt+Enter 切换全屏；Ctrl+Enter 吞掉，
+    /// 避免误触发仍处于焦点状态的全屏按钮而退出全屏。
     /// </summary>
     public bool PreFilterMessage(ref Message m)
     {
-        if (m.Msg != WmKeyDown)
+        if (m.Msg != WmKeyDown && m.Msg != WmSysKeyDown)
             return false;
 
         var key = (Keys)m.WParam.ToInt64() & Keys.KeyCode;
+        var modifiers = ModifierKeys;
+        if (key == Keys.Enter && (modifiers & (Keys.Alt | Keys.Control)) != 0)
+        {
+            if ((modifiers & Keys.Alt) != 0 && (modifiers & Keys.Control) == 0)
+                ToggleFullscreen();
+            return true;
+        }
+        if (_isFullscreen && key == Keys.Enter)
+            return true; // 全屏下裸 Enter 也不应触发残留焦点的全屏按钮
+
         if (!_isFullscreen)
         {
             if (key is Keys.Prior or Keys.Next && !IsTypingControlFocused())
