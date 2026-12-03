@@ -1,0 +1,18 @@
+﻿{
+  "Model": "Hy-MT3-1.8B-Q4_K_M.gguf",
+  "Server": "d:\\iptv\\Native\\llama\\build\\bin\\Release\\llama-server.exe",
+  "Port": 2765,
+  "StartedUtc": "2026-12-03T18:54:28.0591345Z",
+  "FinishedUtc": "2026-12-03T18:57:30.9895425Z",
+  "ServerHealthy": false,
+  "PromptTemplate": "\u5C06\u4EE5\u4E0B\u6587\u672C\u7FFB\u8BD1\u4E3A\u7B80\u4F53\u4E2D\u6587\uFF0C\u6CE8\u610F\u53EA\u9700\u8981\u8F93\u51FA\u7FFB\u8BD1\u540E\u7684\u7ED3\u679C\uFF0C\u4E0D\u8981\u989D\u5916\u89E3\u91CA\uFF1A\n\n{source_text}",
+  "Inference": {
+    "Temperature": 0.7,
+    "TopP": 0.6,
+    "TopK": 20,
+    "RepeatPenalty": 1.05,
+    "MaxTokens": 128
+  },
+  "Results": [],
+  "Error": "llama-server \u5065\u5EB7\u68C0\u67E5\u8D85\u65F6"
+}

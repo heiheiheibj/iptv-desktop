@@ -133,6 +133,14 @@ public static class Theme
         void ApplyTheme(ThemePalette previous, ThemePalette current);
     }
 
+    /// <summary>
+    /// 标记整棵子树的颜色由控件自己按新主题重新赋值，ApplyToTree 不做值映射。
+    /// 用于播放器这类「始终深色、不随皮肤走」的区域，避免同色值跨角色映射错位。
+    /// </summary>
+    public interface IThemeManaged
+    {
+    }
+
     /// <summary>把旧调色板里的颜色值映射为新调色板同角色的颜色；非主题色原样返回。</summary>
     public static Color MapColor(Color color, ThemePalette from, ThemePalette to)
     {
@@ -158,8 +166,15 @@ public static class Theme
 
         void Walk(Control control)
         {
-            if (control is IThemeAware aware)
-                aware.ApplyTheme(previous, current);
+            if (control is IThemeManaged managed)
+            {
+                if (managed is IThemeAware aware)
+                    aware.ApplyTheme(previous, current);
+                return;
+            }
+
+            if (control is IThemeAware themeAware)
+                themeAware.ApplyTheme(previous, current);
 
             control.BackColor = MapColor(control.BackColor, previous, current);
             control.ForeColor = MapColor(control.ForeColor, previous, current);

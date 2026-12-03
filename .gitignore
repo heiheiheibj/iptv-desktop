@@ -11,3 +11,16 @@ vendor/
 
 # IDE / 工具数据
 .codebuddy/
+
+# 本地临时诊断文件与安装包
+_*.log
+_*.bin
+OllamaSetup.exe
+
+# LiveCaption 大体积生成物（由 scripts/build-*.ps1 重新下载/构建）
+Models/
+Native/
+*.zip
+iptv.7z
+IPTV.zip
+hy3-mt/

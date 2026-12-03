@@ -1,0 +1,10 @@
+{
+  "LastSourceFormat": null,
+  "Device": "default playback device",
+  "Chunks": 0,
+  "Samples16K": 0,
+  "Seconds16K": 0,
+  "Errors": [
+    "System.Runtime.InteropServices.COMException (0x80070490): \u627E\u4E0D\u5230\u5143\u7D20\u3002 (0x80070490)\r\n   at System.Runtime.InteropServices.Marshal.ThrowExceptionForHR(Int32 errorCode)\r\n   at NAudio.CoreAudioApi.MMDeviceEnumerator.GetDefaultAudioEndpoint(DataFlow dataFlow, Role role)\r\n   at NAudio.Wave.WasapiLoopbackCapture.GetDefaultLoopbackCaptureDevice()\r\n   at NAudio.Wave.WasapiLoopbackCapture..ctor()\r\n   at IptvDesktop.LiveCaption.Audio.AudioCaptureService..ctor(AudioPipeline pipeline, MMDevice device) in c:\\inetpub\\iptv\\src\\IptvDesktop\\LiveCaption\\Audio\\AudioCaptureService.cs:line 23\r\n   at IptvDesktop.LiveCaption.Audio.AudioCaptureFactory.Create(AudioCaptureMode mode, AudioPipeline pipeline, MMDevice device) in c:\\inetpub\\iptv\\src\\IptvDesktop\\LiveCaption\\Audio\\AudioCaptureFactory.cs:line 23\r\n   at LiveCaptionP1Probe.ProbeForm.StartAsync() in c:\\inetpub\\iptv\\tools\\LiveCaptionP1Probe\\Program.cs:line 101\r\n   at LiveCaptionP1Probe.ProbeForm.\u003C.ctor\u003Eb__11_4(Object _, EventArgs _) in c:\\inetpub\\iptv\\tools\\LiveCaptionP1Probe\\Program.cs:line 72"
+  ]
+}

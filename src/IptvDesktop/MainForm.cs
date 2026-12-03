@@ -1,6 +1,10 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using IptvDesktop.Controls;
+using IptvDesktop.LiveCaption;
+using IptvDesktop.LiveCaption.Caption;
+using IptvDesktop.LiveCaption.Infrastructure;
+using IptvDesktop.LiveCaption.UI;
 using IptvDesktop.Models;
 using IptvDesktop.Services;
 using IptvDesktop.UI;
@@ -62,6 +66,13 @@ public partial class MainForm : Form, IMessageFilter
     private string _themeId = "light";
     private string? _themeFile;
     private bool _firstScanPrompted;
+    private LiveCaptionService? _captions;
+    private SubtitleOverlay? _captionOverlay;
+    private bool _captionRequested;
+    private int _captionFontSize = 28;
+    private int _captionDelayMs;
+    private bool _captionShowOriginal;
+    private readonly System.Windows.Forms.Timer _captionOverlayTimer = new() { Interval = 100 };
 
     public MainForm()
     {
@@ -102,6 +113,13 @@ public partial class MainForm : Form, IMessageFilter
         };
         _playerPanel.FullscreenRequested += (_, _) => ToggleFullscreen();
         _playerPanel.StopRequested += (_, _) => StopPlayback();
+        _playerPanel.CaptionToggleRequested += (_, _) => _ = ToggleCaptionAsync();
+        _playerPanel.CaptionSettingsRequested += (_, _) => ShowCaptionSettings();
+        _captionOverlayTimer.Tick += (_, _) =>
+        {
+            if (_captionOverlay is { Visible: true } overlay)
+                overlay.UpdateBounds(_playerPanel.GetVideoScreenBounds());
+        };
 
         _btnRefresh.Click += (_, _) => _ = LoadCatalogAsync(forceRefresh: true);
         // 扫描全部频道（中国优先）；普通点击只测过期频道（6 小时 TTL），Shift+点击强制全量重测。
@@ -477,7 +495,162 @@ public partial class MainForm : Form, IMessageFilter
         _playerPanel.SetPlaybackFault(null, isFatal: false);
         _playerPanel.HideStatus();
         _player?.Stop();
+        _captions?.SetPaused(true);
+        _captionOverlay?.SetCaption("");
         SetStatus("已停止播放");
+    }
+
+    private async Task ToggleCaptionAsync()
+    {
+        if (_captions != null)
+        {
+            StopCaption();
+            SetStatus("实时字幕已关闭");
+            return;
+        }
+        if (_captionRequested) return;
+        _captionRequested = true;
+        try
+        {
+            string baseDir = AppContext.BaseDirectory;
+            var config = CaptionConfiguration.Load(Path.Combine(baseDir, "Config", "caption.json"));
+            config.Recognition.ModelPath = ResolveCaptionPath(config.Recognition.ModelPath, baseDir);
+            config.Recognition.NativeDirectory = ResolveNativeDirectory(baseDir, "whisper", "whisper.dll");
+            config.Translation.ModelPath = ResolveCaptionPath(config.Translation.ModelPath, baseDir);
+            config.Translation.CpuExecutable = ResolveLlamaExecutable(baseDir, "cpu");
+            config.Translation.CudaExecutable = ResolveLlamaExecutable(baseDir, "cuda");
+            config.Translation.ServerExecutable = config.Translation.CpuExecutable;
+            if (!File.Exists(config.Recognition.ModelPath))
+                throw new FileNotFoundException("Whisper 模型缺失", config.Recognition.ModelPath);
+            if (!File.Exists(config.Translation.ModelPath))
+                throw new FileNotFoundException("翻译模型缺失，请放到 Models/translation/", config.Translation.ModelPath);
+            if (!File.Exists(config.Translation.CpuExecutable))
+                throw new FileNotFoundException("llama-server (CPU) 缺失", config.Translation.CpuExecutable);
+
+            _captionFontSize = config.SubtitleFontSize;
+            _captionDelayMs = config.SubtitleDelayMilliseconds;
+            _captionShowOriginal = config.ShowOriginal;
+            var service = new LiveCaptionService(config);
+            service.SubtitleReady += OnCaptionSegment;
+            service.Error += message => BeginInvoke(() => SetStatus($"字幕错误：{message}"));
+            await service.StartAsync();
+            _captions = service;
+
+            _captionOverlay ??= new SubtitleOverlay();
+            _captionOverlay.SetFontSize(_captionFontSize);
+            _captionOverlay.SetCaption("");
+            _captionOverlay.Show();
+            _captionOverlay.UpdateBounds(_playerPanel.GetVideoScreenBounds());
+            _captionOverlayTimer.Start();
+            _playerPanel.SetCaptionActive(true);
+            SetStatus("实时字幕已开启");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"启动实时字幕失败：{ex.Message}");
+            SetStatus($"实时字幕启动失败：{ex.Message}");
+            StopCaption();
+        }
+        finally
+        {
+            _captionRequested = false;
+        }
+    }
+
+    private void StopCaption()
+    {
+        _captionOverlayTimer.Stop();
+        _captionOverlay?.Hide();
+        _captions?.Dispose();
+        _captions = null;
+        _playerPanel.SetCaptionActive(false);
+    }
+
+    private void OnCaptionSegment(CaptionSegment segment)
+    {
+        if (IsDisposed) return;
+        if (InvokeRequired) { BeginInvoke(new Action(() => OnCaptionSegment(segment))); return; }
+        _captionOverlay?.SetCaption(
+            segment.TranslatedText,
+            _captionShowOriginal ? segment.SourceText : null);
+    }
+
+    private static string ResolveCaptionPath(string path, string baseDir) =>
+        string.IsNullOrWhiteSpace(path)
+            ? path
+            : Path.IsPathRooted(path) ? path : Path.Combine(baseDir, path.Replace('/', Path.DirectorySeparatorChar));
+
+    private static string ResolveNativeDirectory(string baseDir, string kind, string marker)
+    {
+        foreach (var relative in new[]
+        {
+            Path.Combine("Native", kind),
+            Path.Combine("Native", kind, "build", "bin", "Release"),
+        })
+        {
+            string dir = Path.Combine(baseDir, relative);
+            if (File.Exists(Path.Combine(dir, marker))) return dir;
+        }
+        return Path.Combine(baseDir, "Native", kind, "build", "bin", "Release");
+    }
+
+    private static string ResolveLlamaExecutable(string baseDir, string variant)
+    {
+        foreach (var relative in new[]
+        {
+            Path.Combine("Native", "llama", variant, "llama-server.exe"),
+            Path.Combine("Native", "llama", "build", "bin", "Release", "llama-server.exe"),
+        })
+        {
+            string path = Path.Combine(baseDir, relative);
+            if (File.Exists(path)) return path;
+        }
+        return Path.Combine(baseDir, "Native", "llama", variant, "llama-server.exe");
+    }
+
+    private static string ResolveNativeFile(string baseDir, string kind, string fileName)
+    {
+        foreach (var relative in new[]
+        {
+            Path.Combine("Native", kind, fileName),
+            Path.Combine("Native", kind, "build", "bin", "Release", fileName),
+        })
+        {
+            string path = Path.Combine(baseDir, relative);
+            if (File.Exists(path)) return path;
+        }
+        return Path.Combine(baseDir, "Native", kind, "build", "bin", "Release", fileName);
+    }
+
+    private void ShowCaptionSettings()
+    {
+        var control = new CaptionSettingsControl();
+        control.LoadSettings(_captionFontSize, _captionDelayMs, _captionShowOriginal);
+        using var dialog = new Form
+        {
+            Text = "字幕设置",
+            Width = 360,
+            Height = 220,
+            StartPosition = FormStartPosition.CenterParent,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            MaximizeBox = false,
+            MinimizeBox = false,
+        };
+        var ok = new Button { Text = "确定", DialogResult = DialogResult.OK, Dock = DockStyle.Bottom };
+        var cancel = new Button { Text = "取消", DialogResult = DialogResult.Cancel, Dock = DockStyle.Bottom };
+        dialog.Controls.Add(control);
+        dialog.Controls.Add(ok);
+        dialog.Controls.Add(cancel);
+        dialog.AcceptButton = ok;
+        dialog.CancelButton = cancel;
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+
+        _captionFontSize = control.FontSizeValue;
+        _captionDelayMs = control.DelayMilliseconds;
+        _captionShowOriginal = control.ShowOriginal;
+        _captionOverlay?.SetFontSize(_captionFontSize);
+        _captions?.SetCaptionDelay(_captionDelayMs);
+        SetStatus("字幕设置已更新");
     }
 
     protected override void OnKeyDown(KeyEventArgs e)
@@ -631,6 +804,9 @@ public partial class MainForm : Form, IMessageFilter
                 s.WindowStateSaved = (int)WindowState;
             }
         });
+        StopCaption();
+        _captionOverlayTimer.Dispose();
+        _captionOverlay?.Dispose();
         _checkCts?.Cancel();
         _loadCts?.Cancel();
         _logoCts?.Cancel();
@@ -1022,6 +1198,9 @@ public partial class MainForm : Form, IMessageFilter
             _history.Add(channel.Key, channel.Name);
             _hasPlaybackFault = false;
             _isChannelActive = true;
+            _captions?.SwitchChannel();
+            _captions?.SetPaused(false);
+            _captionOverlay?.SetCaption("");
             _playerPanel.SetPlaybackFault(null, isFatal: false);
             _playerPanel.HideStatus();
             _playerPanel.SetNowPlaying(channel);

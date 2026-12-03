@@ -6,12 +6,13 @@ using IptvDesktop.UI;
 
 namespace IptvDesktop.Controls;
 
-public sealed class PlayerPanel : UserControl
+public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeManaged
 {
     private readonly Panel _stage = new();
     private readonly Panel _idleStage = new();
     private readonly Panel _overlay = new();
     private readonly Panel _controlBar = new();
+    private readonly TableLayoutPanel _controlLayout = new();
     private readonly Label _status = new();
     private readonly Label _nowPlaying = new();
     private readonly Label _volumeLabel = new();
@@ -19,6 +20,7 @@ public sealed class PlayerPanel : UserControl
     private readonly System.Windows.Forms.Timer _osdTimer = new();
     private readonly Button _btnStop = new();
     private readonly Button _btnFullscreen = new();
+    private readonly Button _btnCaption = new();
     private readonly Button _btnMute = new();
     private readonly VolumeSlider _volume = new();
 
@@ -30,10 +32,22 @@ public sealed class PlayerPanel : UserControl
 
     public event EventHandler? FullscreenRequested;
     public event EventHandler? StopRequested;
+    public event EventHandler? CaptionToggleRequested;
+    public event EventHandler? CaptionSettingsRequested;
 
     public PlayerService? Player { get; set; }
 
     public VideoView View { get; }
+
+    public Rectangle GetVideoScreenBounds() => View.Visible
+        ? View.RectangleToScreen(View.ClientRectangle)
+        : _stage.RectangleToScreen(_stage.ClientRectangle);
+
+    public void SetCaptionActive(bool active)
+    {
+        _btnCaption.Text = active ? "字幕开" : "字幕";
+        _btnCaption.ForeColor = active ? Theme.Online : Theme.PlayerText;
+    }
 
     public PlayerPanel()
     {
@@ -102,6 +116,55 @@ public sealed class PlayerPanel : UserControl
         };
     }
 
+    public void ApplyTheme(ThemePalette previous, ThemePalette current) => ApplyPlayerTheme();
+
+    /// <summary>
+    /// 播放器区域在所有皮肤下保持深色影院风：直接按当前 Theme.Player* 重新赋值，
+    /// 不走通用值映射（同色值跨角色会映射错位）。
+    /// </summary>
+    private void ApplyPlayerTheme()
+    {
+        BackColor = Theme.Player;
+        _stage.BackColor = Theme.Player;
+        _idleStage.BackColor = Theme.Player;
+        _overlay.BackColor = Color.FromArgb(205, Theme.Player);
+        _status.ForeColor = Theme.PlayerText;
+        if (string.IsNullOrEmpty(_faultText))
+        {
+            _osd.BackColor = Color.FromArgb(215, Theme.PlayerElevated);
+            _osd.ForeColor = Theme.PlayerText;
+        }
+
+        _controlBar.BackColor = Theme.PlayerElevated;
+        _controlLayout.BackColor = Theme.PlayerElevated;
+        _nowPlaying.ForeColor = _isPlaying ? Theme.PlayerText : Theme.PlayerMuted;
+        _volumeLabel.ForeColor = Theme.PlayerMuted;
+
+        ApplyIconButtonTheme(_btnStop);
+        ApplyIconButtonTheme(_btnMute);
+
+        _btnFullscreen.BackColor = Theme.PlayerControl;
+        _btnFullscreen.ForeColor = Theme.PlayerText;
+        _btnFullscreen.FlatAppearance.BorderColor = Theme.PlayerBorder;
+        _btnFullscreen.FlatAppearance.MouseOverBackColor = Theme.PlayerControlHover;
+        _btnFullscreen.FlatAppearance.MouseDownBackColor = Theme.PlayerControlHover;
+        _btnCaption.BackColor = Theme.PlayerControl;
+        _btnCaption.ForeColor = Theme.PlayerText;
+        _btnCaption.FlatAppearance.BorderColor = Theme.PlayerBorder;
+
+        _volume.Invalidate();
+        _idleStage.Invalidate();
+        _controlBar.Invalidate(true);
+    }
+
+    private static void ApplyIconButtonTheme(Button btn)
+    {
+        btn.BackColor = Theme.PlayerElevated;
+        btn.ForeColor = Theme.PlayerText;
+        btn.FlatAppearance.MouseOverBackColor = Theme.PlayerControl;
+        btn.FlatAppearance.MouseDownBackColor = Theme.PlayerElevated;
+    }
+
     private void BuildControlBar()
     {
         _controlBar.Dock = DockStyle.Bottom;
@@ -115,19 +178,17 @@ public sealed class PlayerPanel : UserControl
             e.Graphics.DrawLine(pen, 0, 0, _controlBar.Width, 0);
         };
 
-        var layout = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 6,
-            RowCount = 1,
-            BackColor = Theme.PlayerElevated
-        };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); // 0: Now playing
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));  // 1: Stop
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));  // 2: Mute
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 146)); // 3: Volume slider
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 56));  // 4: Volume %
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 78));  // 5: Fullscreen
+        _controlLayout.Dock = DockStyle.Fill;
+        _controlLayout.ColumnCount = 7;
+        _controlLayout.RowCount = 1;
+        _controlLayout.BackColor = Theme.PlayerElevated;
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); // 0: Now playing
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 56));  // 1: Caption
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));  // 2: Stop
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));  // 3: Mute
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 146)); // 4: Volume slider
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 56));  // 5: Volume %
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 78));  // 6: Fullscreen
 
         _nowPlaying.Dock = DockStyle.Fill;
         _nowPlaying.ForeColor = Theme.PlayerMuted;
@@ -142,6 +203,21 @@ public sealed class PlayerPanel : UserControl
             var dotColor = _isPlaying ? Theme.Online : Theme.PlayerMuted;
             using var b = new SolidBrush(dotColor);
             e.Graphics.FillEllipse(b, 2, (_nowPlaying.Height - 8) / 2f, 8, 8);
+        };
+
+        _btnCaption.Text = "字幕";
+        _btnCaption.Dock = DockStyle.Fill;
+        _btnCaption.FlatStyle = FlatStyle.Flat;
+        _btnCaption.BackColor = Theme.PlayerControl;
+        _btnCaption.ForeColor = Theme.PlayerText;
+        _btnCaption.Font = Theme.Font(8.5f, FontStyle.Bold);
+        _btnCaption.Cursor = Cursors.Hand;
+        _btnCaption.Margin = new Padding(4, 8, 0, 8);
+        _btnCaption.AccessibleName = "开启或关闭实时字幕";
+        _btnCaption.Click += (_, _) => CaptionToggleRequested?.Invoke(this, EventArgs.Empty);
+        _btnCaption.MouseDown += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Right) CaptionSettingsRequested?.Invoke(this, EventArgs.Empty);
         };
 
         ConfigureIconButton(_btnStop, VectorIconKind.Stop, "停止播放");
@@ -203,13 +279,14 @@ public sealed class PlayerPanel : UserControl
         };
         _btnFullscreen.Click += (_, _) => FullscreenRequested?.Invoke(this, EventArgs.Empty);
 
-        layout.Controls.Add(_nowPlaying, 0, 0);
-        layout.Controls.Add(_btnStop, 1, 0);
-        layout.Controls.Add(_btnMute, 2, 0);
-        layout.Controls.Add(_volume, 3, 0);
-        layout.Controls.Add(_volumeLabel, 4, 0);
-        layout.Controls.Add(_btnFullscreen, 5, 0);
-        _controlBar.Controls.Add(layout);
+        _controlLayout.Controls.Add(_nowPlaying, 0, 0);
+        _controlLayout.Controls.Add(_btnCaption, 1, 0);
+        _controlLayout.Controls.Add(_btnStop, 2, 0);
+        _controlLayout.Controls.Add(_btnMute, 3, 0);
+        _controlLayout.Controls.Add(_volume, 4, 0);
+        _controlLayout.Controls.Add(_volumeLabel, 5, 0);
+        _controlLayout.Controls.Add(_btnFullscreen, 6, 0);
+        _controlBar.Controls.Add(_controlLayout);
     }
 
     private static void ConfigureIconButton(Button btn, VectorIconKind kind, string tooltip)

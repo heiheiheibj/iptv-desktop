@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Windows.Forms;
 using IptvDesktop.Controls;
+using IptvDesktop.UI;
 
 namespace IptvDesktop.Tests;
 
@@ -40,6 +41,34 @@ public class PlayerPanelTests
         // 退出全屏隐藏 OSD
         panel.SetFullscreenMode(false);
         Assert.False(osd.Visible);
+    }
+
+    [Fact]
+    public void ApplyTheme_KeepsFullscreenButtonColorsAcrossThemeSwitches()
+    {
+        using var panel = new PlayerPanel();
+        var full = GetPrivateField<Button>(panel, "_btnFullscreen");
+        var original = Theme.Current;
+        try
+        {
+            foreach (var id in new[] { "dark", "black", "light", "dark" })
+            {
+                var previous = Theme.Current;
+                Theme.Apply(Theme.BuiltIn.First(p => p.Id == id));
+                Theme.ApplyToTree(panel, previous);
+
+                Assert.Equal(Theme.PlayerControl, full.BackColor);
+                Assert.Equal(Theme.PlayerText, full.ForeColor);
+                Assert.Equal(Theme.PlayerBorder, full.FlatAppearance.BorderColor);
+                Assert.Equal(Theme.PlayerControlHover, full.FlatAppearance.MouseOverBackColor);
+            }
+        }
+        finally
+        {
+            var previous = Theme.Current;
+            Theme.Apply(original);
+            Theme.ApplyToTree(panel, previous);
+        }
     }
 
     private static T GetPrivateField<T>(object target, string name)

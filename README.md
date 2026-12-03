@@ -26,6 +26,8 @@
 
 未选 MAUI（只做 Windows，跨端抽象多余）；未选 Go（Windows 原生 UI 与播放器嵌入生态不如 WinForms 成熟）。
 
+可选实时中文字幕功能见 `docs/LiveCaption/用户使用说明.md`：播放器控制栏「字幕」按钮开启，英/日/韩语音经本地 Whisper + Hy-MT3 翻译为简体中文；关闭字幕后原播放不受影响。
+
 ## 构建与发布
 
 前置条件：.NET 8 SDK（可编译 net8.0-windows 目标）。

@@ -24,6 +24,7 @@
   <ItemGroup>
     <PackageReference Include="LibVLCSharp" Version="3.10.2" />
     <PackageReference Include="LibVLCSharp.WinForms" Version="3.10.2" />
+    <PackageReference Include="NAudio" Version="2.2.1" />
   </ItemGroup>
 
   <ItemGroup Condition="Exists('..\..\vendor\vlc\libvlc.dll')">

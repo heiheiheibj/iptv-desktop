@@ -64,6 +64,38 @@ if (Test-Path $m3uSrc) {
     Write-Host ("Bundled M3U: {0:N1} MB" -f ((Get-Item $m3uSrc).Length / 1MB))
 }
 
+# LiveCaption: native runtimes, models, config and licenses.
+$nativeOut = Join-Path $out 'Native'
+foreach ($kind in @('whisper')) {
+    $srcDir = Join-Path $root "Native\$kind\build\bin\Release"
+    $dstDir = Join-Path $nativeOut $kind
+    if (Test-Path $srcDir) {
+        New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+        Copy-Item (Join-Path $srcDir '*') $dstDir -Recurse -Force
+        Write-Host ("Bundled native/{0}" -f $kind)
+    } else {
+        Write-Warning "Native/$kind build output not found; captions will not work."
+    }
+}
+foreach ($variant in @('cpu', 'cuda')) {
+    $srcDir = Join-Path $root "Native\llama\$variant"
+    $dstDir = Join-Path $nativeOut "llama\$variant"
+    if (Test-Path (Join-Path $srcDir 'llama-server.exe')) {
+        New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+        Copy-Item (Join-Path $srcDir '*') $dstDir -Recurse -Force
+        Write-Host ("Bundled native/llama/{0}" -f $variant)
+    } else {
+        Write-Warning "Native/llama/$variant not found; run scripts/build-llama.ps1 first."
+    }
+}
+foreach ($dir in @('Models', 'Config', 'License')) {
+    $srcDir = Join-Path $root $dir
+    if (Test-Path $srcDir) {
+        Copy-Item $srcDir (Join-Path $out $dir) -Recurse -Force
+        Write-Host ("Bundled {0}" -f $dir)
+    }
+}
+
 # 内置台标种子：持久种子库 ∪ 本机当前缓存（去重取并集），
 # 这样清空缓存/按需拷回后重新打包也不会丢失已有台标。
 Write-Host 'Bundling logo seed cache...'

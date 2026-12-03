@@ -1,0 +1,29 @@
+[
+  {
+    "ModelLoadMs": 4115
+  },
+  {
+    "Language": "en",
+    "Detected": "en",
+    "Text": "And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country.",
+    "InferenceMs": 105243,
+    "TotalMs": 105265,
+    "Samples": 176000
+  },
+  {
+    "Language": "ja",
+    "Detected": "ja",
+    "Text": "\u4ECA\u65E5\u3001\u6771\u4EAC\u3067\u306F\u6674\u308C\u3067\u6C17\u6E29\u306F25\u5EA6\u3067\u3059\u3002\u65B0\u3057\u3044\u99C5\u304C\u958B\u696D\u3057\u3001\u591A\u304F\u306E\u4EBA\u304C\u5229\u7528\u3057\u307E\u3057\u305F\u3002",
+    "InferenceMs": 101062,
+    "TotalMs": 101067,
+    "Samples": 150560
+  },
+  {
+    "Language": "ko",
+    "Detected": "ko",
+    "Text": "\uC624\uB298 \uC11C\uC6B8\uC740 \uB9D1\uACE0 \uAE30\uC628\uC740 25\uB3C4\uC785\uB2C8\uB2E4. \uC0C8\uB85C\uC6B4 \uC9C0\uD558\uCCA0\uC5ED\uC774 \uAC1C\uC5C5\uD558\uC5EC \uB9CE\uC740 \uC0AC\uB78C\uB4E4\uC774 \uC774\uC6A9\uD588\uC2B5\uB2C8\uB2E4.",
+    "InferenceMs": 98342,
+    "TotalMs": 98342,
+    "Samples": 142880
+  }
+]

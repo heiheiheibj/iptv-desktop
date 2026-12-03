@@ -1,0 +1,3 @@
+retry=1 pos=786432 error=ChunkedEncodingError:('Connection broken: IncompleteRead(790781 bytes read, 1347641379 more expected)', IncompleteRead(790781 bytes read, 1347641379 more expected))
+retry=2 pos=2097152 error=ChunkedEncodingError:('Connection broken: IncompleteRead(1437975 bytes read, 1346207753 more expected)', IncompleteRead(1437975 bytes read, 1346207753 more expected))
+retry=3 pos=2621440 error=ChunkedEncodingError:('Connection broken: IncompleteRead(528917 bytes read, 1345806091 more expected)', IncompleteRead(528917 bytes read, 1345806091 more expected))
