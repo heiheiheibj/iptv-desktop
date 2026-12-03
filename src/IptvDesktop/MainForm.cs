@@ -22,13 +22,16 @@ public partial class MainForm : Form, IMessageFilter
 
     private readonly ContextMenuStrip _themeMenu = new();
     private readonly FavoriteStore _favorites = new();
+    private readonly HistoryStore _history = new();
+    private bool _onlyRecent;
     private readonly HttpClient _httpClient = CatalogService.CreateHttpClient();
     private readonly CatalogService _catalogService;
     private readonly ChannelChecker _checker;
     private readonly EpgService _epg;
     private readonly List<Channel> _view = new();
-    private IReadOnlyDictionary<string, CheckResult> _results = new Dictionary<string, CheckResult>(StringComparer.OrdinalIgnoreCase);
+    private ConcurrentDictionary<string, CheckResult> _results = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource? _checkCts;
+    private CancellationTokenSource? _epgCts;
     private int _checkGeneration;
     private int _loadGeneration;
     private CancellationTokenSource? _loadCts;
@@ -83,8 +86,11 @@ public partial class MainForm : Form, IMessageFilter
         _grid.ShowAllRequested += (_, _) =>
         {
             _onlyFavorites = false;
+            _onlyRecent = false;
             _btnFavorites.Text = "收藏";
+            _btnRecent.Text = "最近";
             _btnFavorites.Invalidate();
+            _btnRecent.Invalidate();
             _filterPanel.Clear();
         };
         _grid.SortRequested += (_, req) =>
@@ -106,6 +112,9 @@ public partial class MainForm : Form, IMessageFilter
         _btnFavorites.Click += (_, _) =>
         {
             _onlyFavorites = !_onlyFavorites;
+            if (_onlyFavorites) _onlyRecent = false;
+            _btnRecent.Text = _onlyRecent ? "最近中" : "最近";
+            _btnRecent.Invalidate();
             _btnFavorites.Text = _onlyFavorites ? "收藏中" : "收藏";
             _btnFavorites.Invalidate();
             _ = ApplyFilterAsync();
@@ -116,6 +125,20 @@ public partial class MainForm : Form, IMessageFilter
         var favoriteMenu = new ContextMenuStrip();
         favoriteMenu.Items.Add("导出收藏…", null, (_, _) => ExportFavorites());
         favoriteMenu.Items.Add("导入收藏…", null, (_, _) => ImportFavorites());
+        favoriteMenu.Items.Add("收藏当前列表（最多 600）", null, (_, _) =>
+        {
+            if (_view.Count == 0)
+            {
+                SetStatus("当前列表为空");
+                return;
+            }
+            var added = 0;
+            foreach (var channel in _view)
+                if (_favorites.Ids.Add(channel.Key))
+                    added++;
+            _favorites.Save();
+            SetStatus(added > 0 ? $"已收藏当前列表 {added} 个频道" : "当前列表频道均已收藏");
+        });
         favoriteMenu.Items.Add(new ToolStripSeparator());
         favoriteMenu.Items.Add("清空收藏", null, (_, _) =>
         {
@@ -130,6 +153,17 @@ public partial class MainForm : Form, IMessageFilter
             SetStatus("已清空收藏");
         });
         _btnFavorites.ContextMenuStrip = favoriteMenu;
+        _btnRecent.Click += (_, _) =>
+        {
+            _onlyRecent = !_onlyRecent;
+            if (_onlyRecent) _onlyFavorites = false;
+            _btnRecent.Text = _onlyRecent ? "最近中" : "最近";
+            _btnFavorites.Text = _onlyFavorites ? "收藏中" : "收藏";
+            _btnRecent.Invalidate();
+            _btnFavorites.Invalidate();
+            _ = ApplyFilterAsync();
+            SetStatus(_onlyRecent ? $"只看最近观看：{_history.Keys.Count} 个频道" : "已显示全部频道");
+        };
         _btnExport.Click += (_, _) => ExportCurrentPlaylist();
 
         _grid.RetryRequested += (_, _) => _ = LoadCatalogAsync(forceRefresh: true);
@@ -257,7 +291,7 @@ public partial class MainForm : Form, IMessageFilter
         var playerInitTask = _player.InitializeAsync();
         var cachedCatalogTask = _catalogService.LoadCachedAsync();
 
-        _results = await resultsTask;
+        _results = new ConcurrentDictionary<string, CheckResult>(await resultsTask, StringComparer.OrdinalIgnoreCase);
         var settings = await settingsTask;
         var playerReady = await playerInitTask;
 
@@ -266,6 +300,13 @@ public partial class MainForm : Form, IMessageFilter
         _themeId = settings?.ThemeId ?? Theme.Current.Id;
         _themeFile = settings?.ThemeFile;
         _firstScanPrompted = settings?.FirstScanPrompted ?? false;
+        if (settings is not null)
+        {
+            _numericConcurrency.Value = Math.Clamp(settings.CheckConcurrency,
+                (int)_numericConcurrency.Minimum, (int)_numericConcurrency.Maximum);
+            _numericTimeout.Value = Math.Clamp(settings.CheckTimeoutSeconds,
+                (int)_numericTimeout.Minimum, (int)_numericTimeout.Maximum);
+        }
         if (settings is not null && _player.IsReady)
         {
             _player.Volume = Math.Clamp(settings.Volume, 0, 125);
@@ -495,6 +536,8 @@ public partial class MainForm : Form, IMessageFilter
                 ThemeId = _themeId,
                 ThemeFile = _themeFile,
                 FirstScanPrompted = _firstScanPrompted,
+                CheckConcurrency = (int)_numericConcurrency.Value,
+                CheckTimeoutSeconds = (int)_numericTimeout.Value,
                 UpdatedAtUtc = DateTimeOffset.UtcNow
             });
         _checkCts?.Cancel();
@@ -535,11 +578,17 @@ public partial class MainForm : Form, IMessageFilter
                 _loadCts.Token,
                 preferBundled: !forceRefresh);
 
-            if (!catalog.FromCache && catalog.Channels.Count > 0)
-                _results = await Task.Run(
-                    () => _checker.PruneResults(catalog.Channels.Select(c => c.Key)), _loadCts.Token);
+            // 基于内存结果做裁剪，不读磁盘；写盘延后到 generation 校验后，避免旧任务覆盖新结果。
+            var validKeys = catalog.Channels.Select(c => c.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var pruned = new ConcurrentDictionary<string, CheckResult>(
+                _results.Where(kv => validKeys.Contains(kv.Key)), StringComparer.OrdinalIgnoreCase);
             if (generation != _loadGeneration)
                 return;
+            if (!catalog.FromCache && catalog.Channels.Count > 0)
+            {
+                _results = pruned;
+                _ = Task.Run(() => _checker.SaveResults(pruned));
+            }
 
             ApplyCatalog(catalog);
             _degradedNoCatalog = catalog.Channels.Count == 0;
@@ -685,7 +734,7 @@ public partial class MainForm : Form, IMessageFilter
                 freshTtl: allChannels || forceAll ? null : TimeSpan.FromHours(6));
             if (generation != _checkGeneration)
                 return; // 已被更新的测活取代
-            _results = checkedResults;
+            _results = new ConcurrentDictionary<string, CheckResult>(checkedResults, StringComparer.OrdinalIgnoreCase);
 
             await ApplyFilterAsync();
             var online = _results.Values.Count(r => r.IsOnline);
@@ -695,7 +744,7 @@ public partial class MainForm : Form, IMessageFilter
         {
             if (generation != _checkGeneration)
                 return;
-            _results = new Dictionary<string, CheckResult>(liveResults, StringComparer.OrdinalIgnoreCase);
+            _results = new ConcurrentDictionary<string, CheckResult>(liveResults, StringComparer.OrdinalIgnoreCase);
             _grid.InvalidateStatusColumns();
             SetStatus("检测已取消（已完成结果已保存）");
         }
@@ -728,6 +777,7 @@ public partial class MainForm : Form, IMessageFilter
         }
 
         _logoCaching = true;
+        _logoCts?.Cancel();
         _logoCts?.Dispose();
         _logoCts = new CancellationTokenSource();
         // 刷新发布包种子索引（发布包升级/目录变更后仍可命中，不重复下载）。
@@ -764,12 +814,14 @@ public partial class MainForm : Form, IMessageFilter
             return;
 
         var criteria = _filterPanel.GetCriteria();
-        var favoriteIds = _onlyFavorites
+        var filterIds = _onlyFavorites
             ? new HashSet<string>(_favorites.Ids, StringComparer.OrdinalIgnoreCase)
-            : null;
-        IReadOnlyList<Channel> channelsSnapshot = favoriteIds is null
+            : _onlyRecent
+                ? new HashSet<string>(_history.Keys, StringComparer.OrdinalIgnoreCase)
+                : null;
+        IReadOnlyList<Channel> channelsSnapshot = filterIds is null
             ? _catalog.Channels
-            : _catalog.Channels.Where(c => favoriteIds.Contains(c.Key)).ToArray();
+            : _catalog.Channels.Where(c => filterIds.Contains(c.Key)).ToArray();
         var resultsSnapshot = _results;
         var sortCol = _gridSortColumn;
         var sortAsc = _gridSortAscending;
@@ -816,6 +868,10 @@ public partial class MainForm : Form, IMessageFilter
         catch (OperationCanceledException)
         {
             // Superseded by newer filter input
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"筛选失败：{ex.Message}", StatusSeverity.Warning);
         }
     }
 
@@ -956,13 +1012,7 @@ public partial class MainForm : Form, IMessageFilter
                 {
                     if (IsDisposed)
                         return;
-                    if (_results is IDictionary<string, CheckResult> dict)
-                        dict[channel.Key] = result;
-                    else
-                        _results = new Dictionary<string, CheckResult>(_results, StringComparer.OrdinalIgnoreCase)
-                        {
-                            [channel.Key] = result
-                        };
+                    _results[channel.Key] = result;
                     _grid.InvalidateStatusColumns();
                     if (_filterPanel.GetCriteria().StatusFilter != "全部")
                         _ = ApplyFilterAsync();
@@ -986,6 +1036,7 @@ public partial class MainForm : Form, IMessageFilter
         try
         {
             _currentChannel = channel;
+            _history.Add(channel.Key);
             _hasPlaybackFault = false;
             _isChannelActive = true;
             _playerPanel.SetPlaybackFault(null, isFatal: false);
@@ -1007,7 +1058,11 @@ public partial class MainForm : Form, IMessageFilter
     {
         try
         {
-            var (current, next) = await _epg.GetNowNextAsync(_catalog?.EpgUrl, channel.Id, _loadCts?.Token ?? default)
+            // 用独立 CTS：片源加载的取消不应中断 EPG，避免标题栏节目信息永久消失。
+            _epgCts?.Cancel();
+            _epgCts?.Dispose();
+            _epgCts = new CancellationTokenSource();
+            var (current, next) = await _epg.GetNowNextAsync(_catalog?.EpgUrl, channel.Id, _epgCts.Token)
                 .ConfigureAwait(false);
             if (IsDisposed || !ReferenceEquals(_currentChannel, channel))
                 return;
@@ -1092,9 +1147,14 @@ public partial class MainForm : Form, IMessageFilter
             foreach (var channel in _view)
             {
                 static string Attr(string? value) => (value ?? string.Empty).Replace("\"", "&quot;");
+                var ua = channel.Headers.FirstOrDefault(h => h.Key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase)).Value;
+                var referer = channel.Headers.FirstOrDefault(h => h.Key.Equals("Referer", StringComparison.OrdinalIgnoreCase)).Value;
                 lines.Add($"#EXTINF:-1 tvg-id=\"{Attr(channel.Id)}\" tvg-logo=\"{Attr(channel.Logo)}\" " +
                           $"tvg-country=\"{Attr(channel.CountryCode)}\" tvg-language=\"{Attr(channel.Language)}\" " +
-                          $"group-title=\"{Attr(channel.CategoryText)}\",{channel.Name}");
+                          $"group-title=\"{Attr(channel.CategoryText)}\"" +
+                          (string.IsNullOrWhiteSpace(ua) ? string.Empty : $" http-user-agent=\"{Attr(ua)}\"") +
+                          (string.IsNullOrWhiteSpace(referer) ? string.Empty : $" http-referrer=\"{Attr(referer)}\"") +
+                          $",{channel.Name}");
                 lines.Add(channel.Url);
             }
             File.WriteAllLines(dialog.FileName, lines, new System.Text.UTF8Encoding(false));
@@ -1129,6 +1189,21 @@ public partial class MainForm : Form, IMessageFilter
             "自定义请求头：",
             channel.Headers.Count == 0 ? "（无）" : string.Join(Environment.NewLine, channel.Headers.Select(h => $"  {h.Key}: {h.Value}"))
         };
+        // EPG 节目单（已缓存时瞬时；未缓存时最多等待 3 秒）。
+        try
+        {
+            var programs = _epg.GetProgramsAsync(_catalog?.EpgUrl, channel.Id)
+                .WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+            if (programs.Count > 0)
+            {
+                lines.Add(string.Empty);
+                lines.Add("【EPG 节目单（当日）】");
+                var now = DateTimeOffset.UtcNow;
+                lines.AddRange(programs.Where(p => p.End > now.AddHours(-2)).Take(30)
+                    .Select(p => $"{p.Start.LocalDateTime:HH:mm}-{p.End.LocalDateTime:HH:mm}  {p.Title}"));
+            }
+        }
+        catch { }
         var text = string.Join(Environment.NewLine, lines);
 
         using var dialog = new Form

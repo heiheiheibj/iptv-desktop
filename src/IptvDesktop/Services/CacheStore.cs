@@ -71,21 +71,29 @@ public static class CacheStore
         }
     }
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, object> WriteLocks =
+        new(StringComparer.OrdinalIgnoreCase);
+
     public static void WriteJson<T>(string fileName, T value)
     {
         var path = PathFor(fileName);
-        var tmp = path + ".tmp";
-        try
+        var gate = WriteLocks.GetOrAdd(fileName, _ => new object());
+        lock (gate)
         {
-            using (var stream = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+            // 唯一临时文件名 + 按文件串行写，避免并发写互相覆盖或占用 .tmp。
+            var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
             {
-                JsonSerializer.Serialize(stream, value, WriteOptions);
+                using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536))
+                {
+                    JsonSerializer.Serialize(stream, value, WriteOptions);
+                }
+                File.Move(tmp, path, overwrite: true);
             }
-            File.Move(tmp, path, overwrite: true);
-        }
-        catch
-        {
-            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            catch
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
         }
     }
 

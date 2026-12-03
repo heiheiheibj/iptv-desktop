@@ -18,6 +18,8 @@ public sealed class ChannelChecker
     private const string CheckFile = "checks.json";
     private readonly HttpClient _httpClient;
     private readonly Func<bool> _isOnline;
+    private readonly object _snapshotLock = new();
+    private Dictionary<string, CheckResult>? _latestSnapshot;
 
     public ChannelChecker(HttpClient httpClient, Func<bool>? isOnline = null)
     {
@@ -136,8 +138,12 @@ public sealed class ChannelChecker
         var result = await CheckOneAsync(channel, timeoutMs, cancellationToken).ConfigureAwait(false);
         await Task.Run(() =>
         {
-            // 写盘前重读最新结果：并发复检多台时，避免各自基于旧快照互相覆盖。
-            var merged = new Dictionary<string, CheckResult>(LoadCached().Results, StringComparer.OrdinalIgnoreCase);
+            // 进程内快照避免每次全量反序列化；CacheStore 写锁保证并发落盘不互相覆盖。
+            Dictionary<string, CheckResult>? snapshot;
+            lock (_snapshotLock)
+                snapshot = _latestSnapshot;
+            var merged = new Dictionary<string, CheckResult>(snapshot ?? LoadCached().Results,
+                StringComparer.OrdinalIgnoreCase);
             foreach (var pair in current)
                 merged.TryAdd(pair.Key, pair.Value);
             merged[channel.Key] = result;
@@ -148,9 +154,12 @@ public sealed class ChannelChecker
 
     public void SaveResults(IReadOnlyDictionary<string, CheckResult> results)
     {
+        var snapshot = new Dictionary<string, CheckResult>(results, StringComparer.OrdinalIgnoreCase);
+        lock (_snapshotLock)
+            _latestSnapshot = snapshot;
         CacheStore.WriteJson(CheckFile, new CheckResultCache
         {
-            Results = new Dictionary<string, CheckResult>(results, StringComparer.OrdinalIgnoreCase),
+            Results = snapshot,
             UpdatedAtUtc = DateTimeOffset.UtcNow
         });
     }

@@ -17,6 +17,8 @@ public sealed class EpgService
     private readonly Func<bool> _isOnline;
     private readonly Dictionary<string, (DateTimeOffset Fetched, Dictionary<string, List<EpgProgram>> Index)> _cache =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Task<Dictionary<string, List<EpgProgram>>?>> _inFlight =
+        new(StringComparer.OrdinalIgnoreCase);
     private readonly object _cacheLock = new();
 
     public EpgService(HttpClient http, Func<bool> isOnline)
@@ -44,14 +46,42 @@ public sealed class EpgService
         return (current, next);
     }
 
-    private async Task<Dictionary<string, List<EpgProgram>>?> GetIndexAsync(string url, CancellationToken ct)
+    /// <summary>取指定频道的节目列表（供完整节目单弹窗使用）。</summary>
+    public async Task<IReadOnlyList<EpgProgram>> GetProgramsAsync(
+        string? epgUrl, string channelId, CancellationToken cancellationToken = default)
     {
+        if (string.IsNullOrWhiteSpace(epgUrl) || string.IsNullOrWhiteSpace(channelId) || !_isOnline())
+            return Array.Empty<EpgProgram>();
+        var index = await GetIndexAsync(epgUrl, cancellationToken).ConfigureAwait(false);
+        return index is not null && index.TryGetValue(channelId, out var programs)
+            ? programs
+            : Array.Empty<EpgProgram>();
+    }
+
+    private Task<Dictionary<string, List<EpgProgram>>?> GetIndexAsync(string url, CancellationToken ct)
+    {
+        Task<Dictionary<string, List<EpgProgram>>?>? running = null;
         lock (_cacheLock)
         {
             if (_cache.TryGetValue(url, out var cached) && DateTimeOffset.UtcNow - cached.Fetched <= CacheTtl)
-                return cached.Index;
+                return Task.FromResult<Dictionary<string, List<EpgProgram>>?>(cached.Index);
+            // 并发换台时同一 EPG URL 只拉一次。
+            if (!_inFlight.TryGetValue(url, out running))
+            {
+                running = FetchIndexAsync(url);
+                _inFlight[url] = running;
+                _ = running.ContinueWith(_ =>
+                {
+                    lock (_cacheLock)
+                        _inFlight.Remove(url);
+                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
         }
+        return running;
+    }
 
+    private async Task<Dictionary<string, List<EpgProgram>>?> FetchIndexAsync(string url)
+    {
         if (!_isOnline())
             return null;
 
@@ -60,14 +90,14 @@ public sealed class EpgService
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             request.Headers.TryAddWithoutValidation("User-Agent", "IptvDesktop/1.0");
             request.Headers.TryAddWithoutValidation("Accept-Encoding", "gzip");
-            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
-                .ConfigureAwait(false);
+            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+                CancellationToken.None).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
 
-            await using var raw = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            await using var raw = await response.Content.ReadAsStreamAsync(CancellationToken.None).ConfigureAwait(false);
             var isGzip = string.Equals(response.Content.Headers.ContentEncoding.FirstOrDefault(), "gzip",
                 StringComparison.OrdinalIgnoreCase);
-            await using var stream = isGzip ? new GZipStream(raw, CompressionMode.Decompress) : raw;
+            Stream stream = isGzip ? new GZipStream(raw, CompressionMode.Decompress) : raw;
             using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
             var doc = XDocument.Parse(await reader.ReadToEndAsync().ConfigureAwait(false));
 

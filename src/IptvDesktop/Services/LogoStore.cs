@@ -453,30 +453,28 @@ public static class LogoStore
         return saved;
     }
 
-    /// <summary>进程内 single-flight：同一 URL 的并发下载共享同一请求，取消由首个调用者持有。</summary>
+    /// <summary>
+    /// 进程内 single-flight：同一 URL 的并发下载共享同一请求。
+    /// 取消只结束本调用者的等待，不影响底层请求；条目在底层真正完成后才移除，避免取消期间重复下载。
+    /// </summary>
     private static async Task<byte[]?> FetchOnceAsync(string url, CancellationToken ct)
     {
-        var created = false;
         var lazy = InFlightDownloads.GetOrAdd(url, key =>
-        {
-            created = true;
-            return new Lazy<Task<byte[]?>>(
+            new Lazy<Task<byte[]?>>(
                 () => DownloadBytesLimitedAsync(key, CancellationToken.None),
-                LazyThreadSafetyMode.ExecutionAndPublication);
-        });
-        try
+                LazyThreadSafetyMode.ExecutionAndPublication));
+        var task = lazy.Value;
+        // 只有任务真正完成才从表中移除；取消等待不会让后续调用者重复发起请求。
+        _ = task.ContinueWith(_ => ((System.Collections.Generic.ICollection<KeyValuePair<string, Lazy<Task<byte[]?>>>>)InFlightDownloads)
+                .Remove(new KeyValuePair<string, Lazy<Task<byte[]?>>>(url, lazy)),
+            CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        if (ct.CanBeCanceled)
         {
-            var task = lazy.Value;
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var completed = await Task.WhenAny(task, Task.Delay(Timeout.Infinite, linked.Token)).ConfigureAwait(false);
-            return completed == task ? await task.ConfigureAwait(false) : null;
+            var completed = await Task.WhenAny(task, Task.Delay(Timeout.Infinite, ct)).ConfigureAwait(false);
+            if (completed != task)
+                return null;
         }
-        finally
-        {
-            // 仅创建者负责移除，避免其他等待者提前清理导致重复下载。
-            if (created)
-                InFlightDownloads.TryRemove(url, out _);
-        }
+        return await task.ConfigureAwait(false);
     }
 
     private static async Task<byte[]?> DownloadBytesLimitedAsync(string url, CancellationToken ct)
