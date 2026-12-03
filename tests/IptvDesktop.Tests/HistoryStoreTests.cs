@@ -6,14 +6,25 @@ namespace IptvDesktop.Tests;
 public class HistoryStoreTests : IDisposable
 {
     private readonly string _fileName;
+    private readonly List<HistoryStore> _stores = new();
 
     public HistoryStoreTests()
     {
         _fileName = $"test-recent-{Guid.NewGuid():N}.json";
     }
 
+    private HistoryStore CreateStore()
+    {
+        var store = new HistoryStore(_fileName);
+        _stores.Add(store);
+        return store;
+    }
+
     public void Dispose()
     {
+        // 先 flush 掉 2 秒防抖写盘，再删除隔离文件，避免遗留垃圾。
+        foreach (var store in _stores)
+            store.Flush();
         var path = CacheStore.PathFor(_fileName);
         if (File.Exists(path))
             File.Delete(path);
@@ -22,7 +33,7 @@ public class HistoryStoreTests : IDisposable
     [Fact]
     public void Add_MovesKeyToFrontAndDedups()
     {
-        var store = new HistoryStore(_fileName);
+        var store = CreateStore();
         store.Add("a");
         store.Add("b");
         store.Add("a");
@@ -33,7 +44,7 @@ public class HistoryStoreTests : IDisposable
     [Fact]
     public void Add_IgnoresNullOrWhitespace()
     {
-        var store = new HistoryStore(_fileName);
+        var store = CreateStore();
         store.Add(null);
         store.Add("");
         store.Add("  ");
@@ -44,7 +55,7 @@ public class HistoryStoreTests : IDisposable
     [Fact]
     public void Add_CapsAtMaxEntries()
     {
-        var store = new HistoryStore(_fileName);
+        var store = CreateStore();
         for (var i = 0; i < 60; i++)
             store.Add($"ch{i:00}");
 
@@ -55,7 +66,7 @@ public class HistoryStoreTests : IDisposable
     [Fact]
     public async Task Add_DebouncedSave_PersistsItemsWithTimestamp()
     {
-        var store = new HistoryStore(_fileName);
+        var store = CreateStore();
         store.Add("channel-1", "央视一套");
         store.Add("channel-2", "凤凰中文"); // 第二次 Add 重置防抖计时
 
@@ -81,7 +92,7 @@ public class HistoryStoreTests : IDisposable
         var path = CacheStore.PathFor(_fileName);
         CacheStore.WriteText(_fileName, "{\"Keys\":[\"legacy-a\",\"legacy-b\"]}");
 
-        var store = new HistoryStore(_fileName);
+        var store = CreateStore();
 
         Assert.Equal(new[] { "legacy-a", "legacy-b" }, store.Keys);
         var items = store.Items;

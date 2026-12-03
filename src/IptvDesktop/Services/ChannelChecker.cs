@@ -21,16 +21,19 @@ public sealed class ChannelChecker
     private const string CheckFile = "checks.json";
     private readonly HttpClient _httpClient;
     private readonly Func<bool> _isOnline;
+    private readonly string _checkFile;
     private readonly object _snapshotLock = new();
     private Dictionary<string, CheckResult>? _latestSnapshot;
 
-    public ChannelChecker(HttpClient httpClient, Func<bool>? isOnline = null)
+    /// <param name="checkFile">结果缓存文件名（测试可注入隔离文件，默认 checks.json）。</param>
+    public ChannelChecker(HttpClient httpClient, Func<bool>? isOnline = null, string? checkFile = null)
     {
         _httpClient = httpClient;
         _isOnline = isOnline ?? (() => NetworkStatus.IsOnline);
+        _checkFile = checkFile ?? CheckFile;
     }
 
-    public CheckResultCache LoadCached() => CacheStore.ReadJson<CheckResultCache>(CheckFile) ?? new CheckResultCache();
+    public CheckResultCache LoadCached() => CacheStore.ReadJson<CheckResultCache>(_checkFile) ?? new CheckResultCache();
 
     public Task<Dictionary<string, CheckResult>> CheckAsync(
         IReadOnlyList<Channel> channels,
@@ -160,7 +163,7 @@ public sealed class ChannelChecker
         var snapshot = new Dictionary<string, CheckResult>(results, StringComparer.OrdinalIgnoreCase);
         lock (_snapshotLock)
             _latestSnapshot = snapshot;
-        CacheStore.WriteJson(CheckFile, new CheckResultCache
+        CacheStore.WriteJson(_checkFile, new CheckResultCache
         {
             Results = snapshot,
             UpdatedAtUtc = DateTimeOffset.UtcNow

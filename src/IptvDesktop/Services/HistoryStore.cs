@@ -46,6 +46,21 @@ public sealed class HistoryStore
         get { lock (_lock) return _items.ToArray(); }
     }
 
+    /// <summary>立即落盘未写入的历史（程序退出时调用，避免 2 秒防抖窗口内丢失）。</summary>
+    public void Flush()
+    {
+        CancellationTokenSource? cts;
+        List<HistoryItem> snapshot;
+        lock (_lock)
+        {
+            cts = _saveCts;
+            _saveCts = null;
+            snapshot = _items.ToList();
+        }
+        cts?.Cancel();
+        CacheStore.WriteJson(_fileName, new HistoryFile { Items = snapshot });
+    }
+
     public void Add(string? key, string? title = null)
     {
         if (string.IsNullOrWhiteSpace(key))
@@ -73,7 +88,12 @@ public sealed class HistoryStore
                 await Task.Delay(SaveDelay, cts.Token).ConfigureAwait(false);
                 List<HistoryItem> snapshot;
                 lock (_lock)
+                {
+                    // 已被更新的批次或 Flush 取代时不再写旧快照。
+                    if (!ReferenceEquals(_saveCts, cts))
+                        return;
                     snapshot = _items.ToList();
+                }
                 CacheStore.WriteJson(_fileName, new HistoryFile { Items = snapshot });
             }
             catch (OperationCanceledException)

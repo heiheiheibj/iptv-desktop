@@ -597,7 +597,8 @@ public partial class MainForm : Form, IMessageFilter
         Application.RemoveMessageFilter(this);
         NetworkStatus.Changed -= OnNetworkAvailabilityChanged;
         _themeMenu.Dispose();
-        // 统一走增量写：保留 settings.json 中其它字段，不整体覆盖。
+        // 防抖窗口内的最近观看也要落盘；设置统一走增量写，不整体覆盖。
+        _history.Flush();
         AppSettingsStore.Update(s =>
         {
             if (_player is { IsReady: true })

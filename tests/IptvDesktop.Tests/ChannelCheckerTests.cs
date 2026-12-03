@@ -7,14 +7,24 @@ using IptvDesktop.Services;
 
 namespace IptvDesktop.Tests;
 
-public class ChannelCheckerTests
+public class ChannelCheckerTests : IDisposable
 {
+    // 每个测试用独立缓存文件，绝不写真实 checks.json（否则会清掉用户上次的测活结果）。
+    private readonly string _checkFile = $"test-checks-{Guid.NewGuid():N}.json";
+
+    public void Dispose()
+    {
+        var path = CacheStore.PathFor(_checkFile);
+        if (File.Exists(path))
+            File.Delete(path);
+    }
+
     [Fact]
     public async Task CheckAsync_SendsHeadersAndMarksOnline()
     {
         using var server = new MiniServer();
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
-        var checker = new ChannelChecker(http);
+        var checker = new ChannelChecker(http, checkFile: _checkFile);
         var channel = new Channel
         {
             Id = "local",
@@ -47,11 +57,11 @@ public class ChannelCheckerTests
 
         using (var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) })
         {
-            await new ChannelChecker(http).CheckAsync(new[] { channel }, 2, 3000);
+            await new ChannelChecker(http, checkFile: _checkFile).CheckAsync(new[] { channel }, 2, 3000);
         }
 
         using var http2 = new HttpClient();
-        var reloaded = new ChannelChecker(http2).LoadCached().Results;
+        var reloaded = new ChannelChecker(http2, checkFile: _checkFile).LoadCached().Results;
         Assert.True(reloaded.TryGetValue("persist_test", out var result));
         Assert.Equal(CheckStatus.Online, result!.Status);
         Assert.True(result.LatencyMs >= 0);
@@ -62,7 +72,7 @@ public class ChannelCheckerTests
     {
         using var server = new MiniServer();
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
-        var checker = new ChannelChecker(http);
+        var checker = new ChannelChecker(http, checkFile: _checkFile);
         var channel = new Channel
         {
             Id = Guid.NewGuid().ToString("N"),
@@ -75,7 +85,7 @@ public class ChannelCheckerTests
         };
 
         var result = await checker.CheckOneAndSaveAsync(channel, 3000, current);
-        var reloaded = new ChannelChecker(http).LoadCached().Results;
+        var reloaded = new ChannelChecker(http, checkFile: _checkFile).LoadCached().Results;
 
         Assert.Equal(CheckStatus.Online, result.Status);
         Assert.Equal(CheckStatus.Online, reloaded[channel.Id].Status);
@@ -86,7 +96,7 @@ public class ChannelCheckerTests
     public async Task CheckAsync_MarksInvalidUrl()
     {
         using var http = new HttpClient();
-        var checker = new ChannelChecker(http);
+        var checker = new ChannelChecker(http, checkFile: _checkFile);
         var channel = new Channel { Id = "bad", Url = "ftp://example.test/live" };
 
         var results = await checker.CheckAsync(new[] { channel }, 2, 1000);
@@ -98,7 +108,7 @@ public class ChannelCheckerTests
     public async Task CheckAsync_OfflineKeepsRemoteCacheAndMarksInvalidUrl()
     {
         using var http = new HttpClient();
-        var checker = new ChannelChecker(http, () => false);
+        var checker = new ChannelChecker(http, () => false, _checkFile);
         var live = new ConcurrentDictionary<string, CheckResult>(StringComparer.OrdinalIgnoreCase);
         live["remote"] = new CheckResult { Status = CheckStatus.Online, HttpCode = 200 };
         var channels = new[]
@@ -118,7 +128,7 @@ public class ChannelCheckerTests
     {
         using var server = new MiniServer();
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
-        var checker = new ChannelChecker(http, () => false);
+        var checker = new ChannelChecker(http, () => false, _checkFile);
         var channel = new Channel
         {
             Id = "local_offline",
