@@ -36,6 +36,15 @@ Write-Host 'Publishing self-contained single-file app...'
 & dotnet publish $project -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o $out
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed: $LASTEXITCODE" }
 
+# WhisperWorker：隔离进程，开关字幕不释放、主程序退出才终止；主程序崩溃不影响它。
+$workerProject = Join-Path $root 'src\WhisperWorker\WhisperWorker.csproj'
+Write-Host 'Publishing WhisperWorker...'
+& dotnet publish $workerProject -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o (Join-Path $out 'worker')
+if ($LASTEXITCODE -ne 0) { throw "WhisperWorker publish failed: $LASTEXITCODE" }
+# 兼容根目录查找（WhisperProcessService 会依次找根目录 / worker 目录）
+Copy-Item (Join-Path $out 'worker\WhisperWorker.exe') (Join-Path $out 'WhisperWorker.exe') -Force
+Write-Host 'Bundled WhisperWorker.exe'
+
 if (-not (Test-Path (Join-Path $vlc 'libvlc.dll'))) {
     Write-Warning 'VLC runtime not found; embedded player will be unavailable.'
 } else {
@@ -69,7 +78,7 @@ $nativeOut = Join-Path $out 'Native'
 foreach ($kind in @('whisper')) {
     $srcDir = Join-Path $root "Native\$kind\build\bin\Release"
     $dstDir = Join-Path $nativeOut $kind
-    if (Test-Path $srcDir) {
+    if (Test-Path (Join-Path $srcDir 'whisper.dll')) {
         New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
         Copy-Item (Join-Path $srcDir '*') $dstDir -Recurse -Force
         Write-Host ("Bundled native/{0}" -f $kind)
@@ -77,17 +86,8 @@ foreach ($kind in @('whisper')) {
         Write-Warning "Native/$kind build output not found; captions will not work."
     }
 }
-foreach ($variant in @('cpu', 'cuda')) {
-    $srcDir = Join-Path $root "Native\llama\$variant"
-    $dstDir = Join-Path $nativeOut "llama\$variant"
-    if (Test-Path (Join-Path $srcDir 'llama-server.exe')) {
-        New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
-        Copy-Item (Join-Path $srcDir '*') $dstDir -Recurse -Force
-        Write-Host ("Bundled native/llama/{0}" -f $variant)
-    } else {
-        Write-Warning "Native/llama/$variant not found; run scripts/build-llama.ps1 first."
-    }
-}
+Copy-Item (Join-Path $root 'scripts\start-ollama.bat') $out -Force
+Write-Host 'Bundled start-ollama.bat'
 foreach ($dir in @('Models', 'Config', 'License')) {
     $srcDir = Join-Path $root $dir
     if (Test-Path $srcDir) {

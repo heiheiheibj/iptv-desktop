@@ -58,6 +58,7 @@ public partial class MainForm : Form, IMessageFilter
     private bool _isFullscreen;
     private bool _hasPlaybackFault;
     private bool _isChannelActive;
+    private readonly UiThreadWatchdog _watchdog;
     private FormWindowState _savedWindowState;
     private FormBorderStyle _savedBorderStyle;
     private Rectangle _savedBounds;
@@ -78,6 +79,8 @@ public partial class MainForm : Form, IMessageFilter
     {
         InitializeComponent();
         KeyPreview = true;
+        _watchdog = new UiThreadWatchdog(() =>
+            $"频道={_currentChannel?.Name ?? "-"} 正在测活={_loadInProgress || _checkCts is not null}");
 
         _catalogService = new CatalogService(_httpClient);
         _checker = new ChannelChecker(_httpClient);
@@ -510,28 +513,28 @@ public partial class MainForm : Form, IMessageFilter
         }
         if (_captionRequested) return;
         _captionRequested = true;
+        SetStatus("正在启动实时字幕…（首次加载识别模型需要数十秒）");
         try
         {
             string baseDir = AppContext.BaseDirectory;
             var config = CaptionConfiguration.Load(Path.Combine(baseDir, "Config", "caption.json"));
             config.Recognition.ModelPath = ResolveCaptionPath(config.Recognition.ModelPath, baseDir);
             config.Recognition.NativeDirectory = ResolveNativeDirectory(baseDir, "whisper", "whisper.dll");
-            config.Translation.ModelPath = ResolveCaptionPath(config.Translation.ModelPath, baseDir);
-            config.Translation.CpuExecutable = ResolveLlamaExecutable(baseDir, "cpu");
-            config.Translation.CudaExecutable = ResolveLlamaExecutable(baseDir, "cuda");
-            config.Translation.ServerExecutable = config.Translation.CpuExecutable;
+            config.Translation.OllamaUrl = ResolveOllamaUrl(config.Translation.OllamaUrl);
             if (!File.Exists(config.Recognition.ModelPath))
                 throw new FileNotFoundException("Whisper 模型缺失", config.Recognition.ModelPath);
-            if (!File.Exists(config.Translation.ModelPath))
-                throw new FileNotFoundException("翻译模型缺失，请放到 Models/translation/", config.Translation.ModelPath);
-            if (!File.Exists(config.Translation.CpuExecutable))
-                throw new FileNotFoundException("llama-server (CPU) 缺失", config.Translation.CpuExecutable);
 
             _captionFontSize = config.SubtitleFontSize;
             _captionDelayMs = config.SubtitleDelayMilliseconds;
             _captionShowOriginal = config.ShowOriginal;
             var service = new LiveCaptionService(config);
             service.SubtitleReady += OnCaptionSegment;
+            service.SubtitleExpired += _ =>
+            {
+                if (IsDisposed) return;
+                if (InvokeRequired) { BeginInvoke(() => _captionOverlay?.SetCaption("")); return; }
+                _captionOverlay?.SetCaption("");
+            };
             service.Error += message => BeginInvoke(() => SetStatus($"字幕错误：{message}"));
             await service.StartAsync();
             _captions = service;
@@ -561,9 +564,13 @@ public partial class MainForm : Form, IMessageFilter
     {
         _captionOverlayTimer.Stop();
         _captionOverlay?.Hide();
-        _captions?.Dispose();
+        var service = _captions;
         _captions = null;
         _playerPanel.SetCaptionActive(false);
+        // 释放链（WASAPI 停止、Ollama 队列排空）含同步等待，绝不能在 UI 线程执行，
+        // 否则 await 回 UI 上下文的 continuation 与 GetResult 互等 → 界面永久卡死。
+        if (service is not null)
+            _ = Task.Run(() => { try { service.Dispose(); } catch { } });
     }
 
     private void OnCaptionSegment(CaptionSegment segment)
@@ -594,19 +601,8 @@ public partial class MainForm : Form, IMessageFilter
         return Path.Combine(baseDir, "Native", kind, "build", "bin", "Release");
     }
 
-    private static string ResolveLlamaExecutable(string baseDir, string variant)
-    {
-        foreach (var relative in new[]
-        {
-            Path.Combine("Native", "llama", variant, "llama-server.exe"),
-            Path.Combine("Native", "llama", "build", "bin", "Release", "llama-server.exe"),
-        })
-        {
-            string path = Path.Combine(baseDir, relative);
-            if (File.Exists(path)) return path;
-        }
-        return Path.Combine(baseDir, "Native", "llama", variant, "llama-server.exe");
-    }
+    private static string ResolveOllamaUrl(string url) =>
+        string.IsNullOrWhiteSpace(url) ? "http://127.0.0.1:11434" : url.TrimEnd('/') + "/";
 
     private static string ResolveNativeFile(string baseDir, string kind, string fileName)
     {
@@ -816,6 +812,9 @@ public partial class MainForm : Form, IMessageFilter
         Thread.Sleep(300);
         _player?.Dispose();
         _httpClient.Dispose();
+        // 主程序退出才终止常驻 whisper worker（开关字幕不释放）。
+        IptvDesktop.LiveCaption.Recognition.WhisperProcessService.Shutdown();
+        _watchdog.Dispose();
         base.OnFormClosing(e);
     }
 

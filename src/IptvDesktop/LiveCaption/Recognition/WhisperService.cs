@@ -4,11 +4,19 @@ using System.Text;
 
 namespace IptvDesktop.LiveCaption.Recognition;
 
-/// <summary>Loads a whisper.cpp model once and runs rolling-window recognition off the UI thread.</summary>
+/// <summary>
+/// whisper.cpp 模型进程级常驻：只加载一次，从不 free。
+/// 所有历史崩溃都发生在关闭字幕时 whisper_free 与 whisper_full 并发（use-after-free）；
+/// 既然原生释放无法安全地与在飞识别协调，干脆不释放，由进程退出时系统回收内存。
+/// 代价是常驻约 600MB 内存，换来的是"开关字幕永不崩"和再次开启秒开。
+/// </summary>
 public sealed class WhisperService : IWhisperService
 {
+    private static readonly object ModelGate = new();
+    private static readonly SemaphoreSlim RecGate = new(1, 1);
+    private static IntPtr _sharedContext;
+
     private readonly WhisperOptions _options;
-    private readonly SemaphoreSlim _gate = new(1, 1);
     private IntPtr _context;
     private bool _disposed;
 
@@ -22,28 +30,39 @@ public sealed class WhisperService : IWhisperService
     public void LoadModel()
     {
         if (IsLoaded || _disposed) return;
-        WhisperNative.Configure(_options.NativeDirectory);
-        var cparams = WhisperNative.ContextDefaultParams();
-        cparams.UseGpu = _options.UseGpu;
-        cparams.FlashAttn = false;
-        cparams.GpuDevice = 0;
-        _context = WhisperNative.InitFromFile(_options.ModelPath, cparams);
-        if (_context == IntPtr.Zero)
-            throw new InvalidOperationException($"whisper.cpp 无法加载模型：{_options.ModelPath}");
+        lock (ModelGate)
+        {
+            if (_sharedContext != IntPtr.Zero)
+            {
+                _context = _sharedContext;
+                return;
+            }
+            WhisperNative.Configure(_options.NativeDirectory);
+            var cparams = WhisperNative.ContextDefaultParams();
+            cparams.UseGpu = _options.UseGpu;
+            cparams.FlashAttn = false;
+            cparams.GpuDevice = 0;
+            _context = WhisperNative.InitFromFile(_options.ModelPath, cparams);
+            if (_context == IntPtr.Zero)
+                throw new InvalidOperationException($"whisper.cpp 无法加载模型：{_options.ModelPath}");
+            _sharedContext = _context; // 常驻，绝不 Free
+        }
     }
 
     public async Task<RecognitionResult> RecognizeAsync(float[] audio16KMono, string? language, CancellationToken cancellationToken)
     {
+        if (_disposed)
+            throw new ObjectDisposedException(nameof(WhisperService));
         if (!IsLoaded) LoadModel();
         cancellationToken.ThrowIfCancellationRequested();
-        await _gate.WaitAsync(cancellationToken);
+        await RecGate.WaitAsync(cancellationToken);
         try
         {
             return await Task.Run(() => RecognizeCore(audio16KMono, language, cancellationToken), cancellationToken);
         }
         finally
         {
-            _gate.Release();
+            RecGate.Release();
         }
     }
 
@@ -108,13 +127,8 @@ public sealed class WhisperService : IWhisperService
 
     public void Dispose()
     {
-        if (_disposed) return;
+        // 不释放模型：_sharedContext 进程级常驻，任何 free 都可能与在飞 whisper_full 撞车。
+        // 这里只标记本实例不再接受新识别；已加载的上下文留给下次开启字幕复用。
         _disposed = true;
-        if (_context != IntPtr.Zero)
-        {
-            WhisperNative.Free(_context);
-            _context = IntPtr.Zero;
-        }
-        _gate.Dispose();
     }
 }

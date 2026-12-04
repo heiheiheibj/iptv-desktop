@@ -52,6 +52,8 @@ public sealed class SubtitleOverlay : Form
     public void SetCaption(string? chinese, string? original = null)
     {
         _label.Text = string.IsNullOrEmpty(original) ? chinese ?? "" : $"{original}\n{chinese}";
+        // 空字幕时连黑色底板一起隐藏，否则视频上会一直挂一条无字的黑条。
+        _label.Visible = _label.Text.Length > 0;
     }
 
     /// <summary>Places the overlay at the bottom of the given screen rectangle (physical pixels).</summary>

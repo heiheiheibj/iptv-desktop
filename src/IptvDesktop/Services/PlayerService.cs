@@ -160,12 +160,20 @@ public sealed class PlayerService : IDisposable
     /// 异步切换频道：将 LibVLC Stop/Play 移出 UI 线程，避免坏源阻塞卡死界面。
     /// 快速连点切台时只执行最后一次请求。
     /// </summary>
-    public async Task PlayAsync(Channel channel)
+    public Task PlayAsync(Channel channel)
     {
         if (_libVlc is null || _player is null || _disposed)
             throw new InvalidOperationException("播放器尚未初始化，请检查 VLC 运行库。");
 
         var generation = Interlocked.Increment(ref _playGeneration);
+        // 必须 Task.Run：信号量空闲时 await WaitAsync() 会在调用线程（UI 线程）上同步继续，
+        // 里面的 libvlc Stop() 遇到僵死流（断流、UDP 黑洞）会阻塞数秒以上 → UI 白屏无响应。
+        // 校验与代次登记留在调用线程，其余全部强制到线程池。
+        return Task.Run(() => PlayCoreAsync(channel, generation));
+    }
+
+    private async Task PlayCoreAsync(Channel channel, long generation)
+    {
         await _playGate.WaitAsync().ConfigureAwait(false);
         try
         {

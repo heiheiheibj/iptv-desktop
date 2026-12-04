@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>WhisperWorker</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- 与桌面主程序共用同一套 whisper P/Invoke 定义（链接源码，不引用 WinForms 主项目） -->
+    <Compile Include="..\IptvDesktop\LiveCaption\Recognition\WhisperNative.cs" Link="WhisperNative.cs" />
+    <Compile Include="..\IptvDesktop\LiveCaption\Recognition\WhisperOptions.cs" Link="WhisperOptions.cs" />
+    <Compile Include="..\IptvDesktop\LiveCaption\Recognition\RecognitionResult.cs" Link="RecognitionResult.cs" />
+  </ItemGroup>
+</Project>

@@ -1,12 +1,16 @@
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace IptvDesktop.LiveCaption.Recognition;
 
-/// <summary>P/Invoke bindings for whisper.cpp 1.9.6. Struct layout mirrors include/whisper.h exactly.</summary>
+/// <summary>P/Invoke bindings for whisper.cpp. Struct layout mirrors include/whisper.h exactly.</summary>
 internal static class WhisperNative
 {
     private static readonly object Gate = new();
     private static bool _resolverSet;
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void LoadAllFromPathFn(IntPtr utf8Path);
 
     public static void Configure(string nativeDirectory)
     {
@@ -16,7 +20,36 @@ internal static class WhisperNative
             string dll = Path.Combine(nativeDirectory, "whisper.dll");
             NativeLibrary.SetDllImportResolver(typeof(WhisperNative).Assembly, (name, _, _) =>
                 name == "whisper" && File.Exists(dll) ? NativeLibrary.Load(dll) : IntPtr.Zero);
+            // Official b5907 binaries build ggml with GGML_BACKEND_DL: the CPU backend
+            // lives in ggml-cpu-*.dll variants and is registered only by
+            // ggml_backend_load_all_from_path. whisper.cpp itself never calls it
+            // (only examples/cli does), so a bare whisper_init sees 0 backends and
+            // aborts. Load the variants explicitly, before the first whisper_init.
+            RegisterBackends(nativeDirectory, dll);
             _resolverSet = true;
+        }
+    }
+
+    private static void RegisterBackends(string nativeDirectory, string whisperDll)
+    {
+        if (!File.Exists(whisperDll)) return;
+        NativeLibrary.Load(whisperDll); // pulls ggml.dll + ggml-base.dll into the process
+        string ggmlDll = Path.Combine(nativeDirectory, "ggml.dll");
+        if (!File.Exists(ggmlDll)) return;
+        if (!NativeLibrary.TryLoad(ggmlDll, out IntPtr ggml) ||
+            !NativeLibrary.TryGetExport(ggml, "ggml_backend_load_all_from_path", out IntPtr fn))
+            return;
+        var loadAll = Marshal.GetDelegateForFunctionPointer<LoadAllFromPathFn>(fn);
+        byte[] utf8 = Encoding.UTF8.GetBytes(nativeDirectory + "\0");
+        IntPtr path = Marshal.AllocHGlobal(utf8.Length);
+        try
+        {
+            Marshal.Copy(utf8, 0, path, utf8.Length);
+            loadAll(path);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(path);
         }
     }
 
@@ -109,6 +142,8 @@ internal static class WhisperNative
         public nuint NGrammarRules;
         public nuint IStartRule;
         public float GrammarPenalty;
+        [MarshalAs(UnmanagedType.I1)] public bool Vad;
+        public IntPtr VadModelPath;
         public WhisperVadParams VadParams;
     }
 

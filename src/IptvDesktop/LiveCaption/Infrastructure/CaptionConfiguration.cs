@@ -39,9 +39,9 @@ public sealed class CaptionConfiguration
 
         if (root.TryGetProperty("Translation", out var tr))
         {
-            cfg.Translation.ModelPath = GetString(tr, "Model", cfg.Translation.ModelPath);
             cfg.Translation.TargetLanguage = GetString(tr, "TargetLanguage", cfg.Translation.TargetLanguage);
-            cfg.Translation.PreferGpu = !tr.TryGetProperty("PreferGpu", out var preferGpu) || preferGpu.GetBoolean();
+            cfg.Translation.OllamaUrl = GetString(tr, "OllamaUrl", cfg.Translation.OllamaUrl);
+            cfg.Translation.OllamaModel = GetString(tr, "OllamaModel", cfg.Translation.OllamaModel);
             if (tr.TryGetProperty("MaxTokens", out var m)) cfg.Translation.MaxTokens = m.GetInt32();
             if (tr.TryGetProperty("Temperature", out var temp)) cfg.Translation.Temperature = temp.GetDouble();
             if (tr.TryGetProperty("TopP", out var p)) cfg.Translation.TopP = p.GetDouble();
