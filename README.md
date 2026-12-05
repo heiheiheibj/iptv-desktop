@@ -1,6 +1,6 @@
 # IPTV 直播选台（Windows）
 
-一个纯 Windows 桌面的 IPTV 直播选台工具。它以 `https://iptv-org.github.io/iptv/index.m3u` 为唯一片源入口，负责解析、分类、搜索、并发测活与内嵌播放。
+一个纯 Windows 桌面的 IPTV 直播选台工具。默认内置并接入公开片源 `https://iptv-org.github.io/iptv/index.m3u`（亦支持通过「片源管理」导入本地或自定义 M3U 订阅），负责解析、分类、搜索、并发测活、录像与实时 AI 字幕翻译播放。
 
 ## 功能
 
@@ -127,6 +127,10 @@ Invoke-WebRequest -Uri 'https://free.nchc.org.tw/vlc/vlc/3.0.24/win64/vlc-3.0.24
 - 列表上限 5000 条（性能取舍）；导出 M3U 与 PgUp/PgDn 换台均只覆盖当前筛选结果的前 5000 条。
 - 片源没有 `tvg-country` / `tvg-language` 字段时，国家由 `tvg-id` 后缀推断，语言由显式字段、名称关键词或国家常用语言推断；不确定时归入「其他」，不杜撰精确来源。
 - 片源为公开直播频道集合，节目可用性取决于上游；本软件不缓存或分发媒体内容。
+
+## 致谢
+
+- 感谢开源项目 [**iptv-org/iptv**](https://github.com/iptv-org/iptv) 长期维护并免费提供公开直播源汇总清单，本软件默认片源地址为：`https://iptv-org.github.io/iptv/index.m3u`。
 
 ## 验收
 
