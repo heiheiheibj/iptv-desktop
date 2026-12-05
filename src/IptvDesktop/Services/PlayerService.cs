@@ -1,7 +1,9 @@
 using System.Net.NetworkInformation;
+using IptvDesktop.Audio;
+using IptvDesktop.Config;
+using IptvDesktop.Models;
 using LibVLCSharp.Shared;
 using LibVLCSharp.WinForms;
-using IptvDesktop.Models;
 
 namespace IptvDesktop.Services;
 
@@ -21,9 +23,13 @@ public sealed class PlayerService : IDisposable
     private LibVLC? _libVlc;
     private MediaPlayer? _player;
     private Media? _currentMedia;
+    private Channel? _currentChannel;
+    private VlcAudioOutput? _audioOutput;
+    private SubtitleOptions _subtitleOptions = new();
     private System.Threading.Timer? _healthTimer;
     private long _playGeneration;
     private volatile bool _isSwitching;
+    private volatile bool _isPaused;
     private bool _networkSubscribed;
     private bool _disposed;
 
@@ -35,8 +41,13 @@ public sealed class PlayerService : IDisposable
     public event EventHandler<string>? Error;
     public event EventHandler? PlaybackStarted;
     public event EventHandler<PlaybackStatusInfo>? StatusChanged;
+    public event EventHandler<string>? AudioFallbackNotice;
+    public event EventHandler? ChannelSwitching;
+    public event EventHandler<bool>? PauseChanged;
 
     public bool IsReady => _libVlc is not null && _player is not null && !_disposed;
+    public bool IsPaused => _isPaused;
+    public VlcAudioOutput? AudioOutput => _audioOutput;
 
     public int Volume
     {
@@ -44,6 +55,7 @@ public sealed class PlayerService : IDisposable
         set
         {
             _volume = Math.Clamp(value, 0, MaxVolume);
+            _audioOutput?.SetVolumeState(_volume, _muted);
             if (_player is not null && !_disposed)
                 _player.Volume = _volume;
         }
@@ -55,12 +67,36 @@ public sealed class PlayerService : IDisposable
         set
         {
             _muted = value;
+            _audioOutput?.SetVolumeState(_volume, _muted);
             if (_player is not null && !_disposed)
                 _player.Mute = value;
         }
     }
 
-    public PlayerService(VideoView view) => _view = view;
+    public PlayerService(VideoView view, SubtitleOptions? subtitleOptions = null)
+    {
+        _view = view;
+        if (subtitleOptions is not null)
+        {
+            subtitleOptions.Normalize();
+            _subtitleOptions = subtitleOptions;
+        }
+        else
+        {
+            _subtitleOptions = SubtitleOptionsStore.Load();
+        }
+    }
+
+    public void UpdateSubtitleOptions(SubtitleOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        options.Normalize();
+        _subtitleOptions = options;
+        if (_player is not null && _audioOutput is { IsAttached: true })
+        {
+            try { _player.SetAudioDelay(options.Audio.AudioSyncOffsetMs * 1000L); } catch { }
+        }
+    }
 
     public bool Initialize()
     {
@@ -90,47 +126,27 @@ public sealed class PlayerService : IDisposable
             _libVlc = new LibVLC(options.ToArray());
             _libVlc.Log += OnVlcLog;
 
-            _player = new MediaPlayer(_libVlc);
-            _player.Opening += (_, _) =>
+            _player = CreateMediaPlayer(_libVlc);
+
+            if (SubtitleOptions.IsSubtitleFeatureAvailable(_subtitleOptions))
             {
-                if (!_isSwitching)
-                    UpdateTracker(t => t.OnOpening(DateTime.UtcNow));
-            };
-            _player.Buffering += (_, e) =>
+                var audioOutput = new VlcAudioOutput(_subtitleOptions.Audio);
+                if (audioOutput.TryAttach(_player))
+                {
+                    audioOutput.SetVolumeState(_volume, _muted);
+                    audioOutput.AudioOutputFailed += (_, reason) => _ = FallbackToNativeAudioAsync(reason);
+                    _audioOutput = audioOutput;
+                }
+                else
+                {
+                    audioOutput.Dispose();
+                    AudioFallbackNotice?.Invoke(this, "NAudio WASAPI 音频输出初始化失败，已自动恢复为播放器原生音频输出。");
+                }
+            }
+            else
             {
-                if (!_isSwitching)
-                    UpdateTracker(t => t.OnBuffering(e.Cache, DateTime.UtcNow, IsNetworkAvailable()));
-            };
-            _player.Playing += (_, _) =>
-            {
-                if (_isSwitching)
-                    return;
-                PlaybackStarted?.Invoke(this, EventArgs.Empty);
-                UpdateTracker(t => t.OnPlaying(DateTime.UtcNow));
-            };
-            _player.Paused += (_, _) =>
-            {
-                if (!_isSwitching)
-                    UpdateTracker(t => t.OnPaused(DateTime.UtcNow));
-            };
-            _player.EndReached += (_, _) =>
-            {
-                if (!_isSwitching)
-                    UpdateTracker(t => t.OnEndReached(DateTime.UtcNow, IsNetworkAvailable()));
-            };
-            _player.EncounteredError += (_, _) =>
-            {
-                if (_isSwitching)
-                    return;
-                var info = UpdateTracker(t => t.OnEncounteredError(DateTime.UtcNow, IsNetworkAvailable()));
-                if (info is not null)
-                    Error?.Invoke(this, info.Message);
-            };
-            _player.TimeChanged += (_, e) =>
-            {
-                if (!_isSwitching)
-                    UpdateTracker(t => t.OnTimeChanged(e.Time, DateTime.UtcNow));
-            };
+                AppLog.Info("[Audio] 未检测到字幕模型，运行于纯净播放模式（使用 LibVLC 原生音频输出）");
+            }
 
             if (!_networkSubscribed)
             {
@@ -152,7 +168,147 @@ public sealed class PlayerService : IDisposable
         }
     }
 
+    private MediaPlayer CreateMediaPlayer(LibVLC libVlc)
+    {
+        var player = new MediaPlayer(libVlc);
+        player.Opening += (_, _) =>
+        {
+            if (!_isSwitching)
+                UpdateTracker(t => t.OnOpening(DateTime.UtcNow));
+        };
+        player.Buffering += (_, e) =>
+        {
+            if (!_isSwitching)
+                UpdateTracker(t => t.OnBuffering(e.Cache, DateTime.UtcNow, IsNetworkAvailable()));
+        };
+        player.Playing += (_, _) =>
+        {
+            if (_isSwitching)
+                return;
+            PlaybackStarted?.Invoke(this, EventArgs.Empty);
+            UpdateTracker(t => t.OnPlaying(DateTime.UtcNow));
+        };
+        player.Paused += (_, _) =>
+        {
+            if (!_isSwitching)
+                UpdateTracker(t => t.OnPaused(DateTime.UtcNow));
+        };
+        player.EndReached += (_, _) =>
+        {
+            if (!_isSwitching)
+                UpdateTracker(t => t.OnEndReached(DateTime.UtcNow, IsNetworkAvailable()));
+        };
+        player.EncounteredError += (_, _) =>
+        {
+            if (_isSwitching)
+                return;
+            var info = UpdateTracker(t => t.OnEncounteredError(DateTime.UtcNow, IsNetworkAvailable()));
+            if (info is not null)
+                Error?.Invoke(this, info.Message);
+        };
+        player.TimeChanged += (_, e) =>
+        {
+            if (!_isSwitching)
+                UpdateTracker(t => t.OnTimeChanged(e.Time, DateTime.UtcNow));
+        };
+        return player;
+    }
+
+    private async Task FallbackToNativeAudioAsync(string reason)
+    {
+        if (_disposed || _libVlc is null)
+            return;
+
+        await _playGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (_disposed || _libVlc is null)
+                return;
+
+            _isSwitching = true;
+            var oldPlayer = _player;
+            try { oldPlayer?.Stop(); } catch { }
+
+            var oldAudio = _audioOutput;
+            _audioOutput = null;
+            oldAudio?.Dispose();
+
+            var newPlayer = CreateMediaPlayer(_libVlc);
+            _player = newPlayer;
+            DetachView(Volatile.Read(ref _playGeneration));
+            EnsureViewAttached();
+            oldPlayer?.Dispose();
+
+            newPlayer.Volume = _volume;
+            newPlayer.Mute = _muted;
+
+            var channel = _currentChannel;
+            if (channel is not null)
+            {
+                var media = BuildMedia(_libVlc, channel);
+                lock (_mediaLock)
+                {
+                    var prevMedia = _currentMedia;
+                    _currentMedia = media;
+                    newPlayer.Media = media;
+                    prevMedia?.Dispose();
+                }
+                newPlayer.Play();
+            }
+
+            _isSwitching = false;
+            AppLog.Warn($"[Audio] 已降级恢复 LibVLC 原生音频输出：{reason}");
+            AudioFallbackNotice?.Invoke(this, $"{reason}，已自动恢复为播放器原生音频输出。");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("[Audio] 降级恢复 LibVLC 原生音频输出失败", ex);
+        }
+        finally
+        {
+            _isSwitching = false;
+            _playGate.Release();
+        }
+    }
+
+    private static Media BuildMedia(LibVLC libVlc, Channel channel)
+    {
+        var media = new Media(libVlc, channel.Url, FromType.FromLocation);
+        if (channel.Headers.TryGetValue("User-Agent", out var userAgent) && !string.IsNullOrWhiteSpace(userAgent))
+            media.AddOption($":http-user-agent={userAgent}");
+        if (channel.Headers.TryGetValue("Referer", out var referer) && !string.IsNullOrWhiteSpace(referer))
+            media.AddOption($":http-referer={referer}");
+        media.AddOption($":network-caching={NetworkCachingMs}");
+        return media;
+    }
+
     public Task<bool> InitializeAsync() => Task.Run(Initialize);
+
+    public void SetPaused(bool paused)
+    {
+        var player = _player;
+        if (player is null || _disposed || _currentChannel is null)
+            return;
+
+        _isPaused = paused;
+        try
+        {
+            player.SetPause(paused);
+            _audioOutput?.SetPaused(paused);
+            PauseChanged?.Invoke(this, paused);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"切换暂停失败: {ex.Message}");
+        }
+    }
+
+    public bool TogglePause()
+    {
+        var next = !_isPaused;
+        SetPaused(next);
+        return next;
+    }
 
     public void Play(Channel channel) => _ = PlayAsync(channel);
 
@@ -177,13 +333,26 @@ public sealed class PlayerService : IDisposable
         await _playGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (_disposed || generation != Volatile.Read(ref _playGeneration))
+            var player = _player;
+            var libVlc = _libVlc;
+            if (_disposed || player is null || libVlc is null || generation != Volatile.Read(ref _playGeneration))
                 return;
+
+            _currentChannel = channel;
+            if (_isPaused)
+            {
+                _isPaused = false;
+                PauseChanged?.Invoke(this, false);
+            }
 
             EnsureViewAttached();
 
             _isSwitching = true;
-            _player.Stop();
+            ChannelSwitching?.Invoke(this, EventArgs.Empty);
+            player.Stop();
+            _audioOutput?.SetPaused(false);
+            _audioOutput?.ClearBuffers();
+
             Media? oldMedia;
             lock (_mediaLock)
             {
@@ -195,26 +364,22 @@ public sealed class PlayerService : IDisposable
             if (_disposed || generation != Volatile.Read(ref _playGeneration))
                 return;
 
-            var media = new Media(_libVlc, channel.Url, FromType.FromLocation);
-            if (channel.Headers.TryGetValue("User-Agent", out var userAgent) && !string.IsNullOrWhiteSpace(userAgent))
-                media.AddOption($":http-user-agent={userAgent}");
-            if (channel.Headers.TryGetValue("Referer", out var referer) && !string.IsNullOrWhiteSpace(referer))
-                media.AddOption($":http-referer={referer}");
-            media.AddOption($":network-caching={NetworkCachingMs}");
+            var media = BuildMedia(libVlc, channel);
 
             lock (_mediaLock)
             {
                 _currentMedia = media;
-                _player.Media = media;
+                player.Media = media;
             }
 
             UpdateTracker(t => t.BeginPlay(channel.Name, DateTime.UtcNow));
             // 必须在 Play() 之后才解除切换标记：否则旧媒体的迟到错误事件会误报成新频道故障。
-            _player.Play();
+            player.Play();
             _isSwitching = false;
 
-            _player.Volume = _volume;
-            _player.Mute = _muted;
+            _audioOutput?.SetVolumeState(_volume, _muted);
+            player.Volume = _volume;
+            player.Mute = _muted;
         }
         finally
         {
@@ -261,6 +426,15 @@ public sealed class PlayerService : IDisposable
         if (_player is null || _disposed)
             return;
         var generation = Interlocked.Increment(ref _playGeneration);
+        _currentChannel = null;
+        if (_isPaused)
+        {
+            _isPaused = false;
+            PauseChanged?.Invoke(this, false);
+        }
+        _audioOutput?.SetPaused(false);
+        _audioOutput?.ClearBuffers();
+        ChannelSwitching?.Invoke(this, EventArgs.Empty);
         UpdateTracker(t => t.Stop());
         DetachView(generation);
         _ = Task.Run(() =>
@@ -268,7 +442,12 @@ public sealed class PlayerService : IDisposable
             // 若期间已开始新的播放，本次 Stop 必须失效，不能停掉新频道。
             if (generation != Volatile.Read(ref _playGeneration))
                 return;
-            try { _player?.Stop(); } catch { }
+            try
+            {
+                _player?.Stop();
+                _audioOutput?.ClearBuffers();
+            }
+            catch { }
         });
     }
 
@@ -308,6 +487,8 @@ public sealed class PlayerService : IDisposable
                     }
                     media?.Dispose();
                     _player?.Dispose();
+                    _audioOutput?.Dispose();
+                    _audioOutput = null;
                     _libVlc?.Dispose();
                 }
                 catch

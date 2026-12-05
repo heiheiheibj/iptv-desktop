@@ -18,6 +18,7 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
     private readonly Label _volumeLabel = new();
     private readonly Label _osd = new();
     private readonly System.Windows.Forms.Timer _osdTimer = new();
+    private readonly Button _btnPause = new();
     private readonly Button _btnStop = new();
     private readonly Button _btnFullscreen = new();
     private readonly Button _btnCaption = new();
@@ -25,12 +26,14 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
     private readonly VolumeSlider _volume = new();
 
     private bool _isPlaying;
+    private bool _isPaused;
     private bool _isMuted;
     private bool _isFullscreen;
     private string? _faultText;
     private bool _faultIsFatal;
 
     public event EventHandler? FullscreenRequested;
+    public event EventHandler? PauseToggleRequested;
     public event EventHandler? StopRequested;
     public event EventHandler? CaptionToggleRequested;
     public event EventHandler? CaptionSettingsRequested;
@@ -43,10 +46,37 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
         ? View.RectangleToScreen(View.ClientRectangle)
         : _stage.RectangleToScreen(_stage.ClientRectangle);
 
-    public void SetCaptionActive(bool active)
+    public void SetCaptionButtonVisible(bool visible)
     {
-        _btnCaption.Text = active ? "字幕开" : "字幕";
-        _btnCaption.ForeColor = active ? Theme.Online : Theme.PlayerText;
+        _btnCaption.Visible = visible;
+        if (_controlLayout.ColumnStyles.Count > 1)
+            _controlLayout.ColumnStyles[1].Width = visible ? 68 : 0;
+    }
+
+    public void SetCaptionActive(bool active, string? languageCode = null)
+    {
+        if (!active)
+        {
+            _btnCaption.Text = "字幕";
+            _btnCaption.ForeColor = Theme.PlayerText;
+            return;
+        }
+
+        var tag = languageCode?.Trim().ToLowerInvariant() switch
+        {
+            "ja" => "日",
+            "ko" => "韩",
+            _ => "英"
+        };
+        _btnCaption.Text = $"字幕·{tag}";
+        _btnCaption.ForeColor = Theme.Online;
+    }
+
+    public void SetPaused(bool paused)
+    {
+        _isPaused = paused;
+        _btnPause.Text = paused ? "继续" : "暂停";
+        _btnPause.ForeColor = paused ? Theme.WarningText : Theme.PlayerText;
     }
 
     public PlayerPanel()
@@ -151,6 +181,10 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
         _btnCaption.BackColor = Theme.PlayerControl;
         _btnCaption.ForeColor = Theme.PlayerText;
         _btnCaption.FlatAppearance.BorderColor = Theme.PlayerBorder;
+        _btnPause.BackColor = Theme.PlayerControl;
+        _btnPause.ForeColor = _isPaused ? Theme.WarningText : Theme.PlayerText;
+        _btnPause.FlatAppearance.BorderColor = Theme.PlayerBorder;
+        _btnPause.FlatAppearance.MouseOverBackColor = Theme.PlayerControlHover;
 
         _volume.Invalidate();
         _idleStage.Invalidate();
@@ -179,16 +213,17 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
         };
 
         _controlLayout.Dock = DockStyle.Fill;
-        _controlLayout.ColumnCount = 7;
+        _controlLayout.ColumnCount = 8;
         _controlLayout.RowCount = 1;
         _controlLayout.BackColor = Theme.PlayerElevated;
         _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); // 0: Now playing
-        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 56));  // 1: Caption
-        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));  // 2: Stop
-        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));  // 3: Mute
-        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 146)); // 4: Volume slider
-        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 56));  // 5: Volume %
-        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 78));  // 6: Fullscreen
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 68));  // 1: Caption
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 52));  // 2: Pause/Resume
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));  // 3: Stop
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));  // 4: Mute
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 146)); // 5: Volume slider
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 56));  // 6: Volume %
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 78));  // 7: Fullscreen
 
         _nowPlaying.Dock = DockStyle.Fill;
         _nowPlaying.ForeColor = Theme.PlayerMuted;
@@ -219,6 +254,20 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
         {
             if (e.Button == MouseButtons.Right) CaptionSettingsRequested?.Invoke(this, EventArgs.Empty);
         };
+
+        _btnPause.Text = "暂停";
+        _btnPause.Dock = DockStyle.Fill;
+        _btnPause.FlatStyle = FlatStyle.Flat;
+        _btnPause.BackColor = Theme.PlayerControl;
+        _btnPause.ForeColor = Theme.PlayerText;
+        _btnPause.Font = Theme.Font(8.5f, FontStyle.Bold);
+        _btnPause.Cursor = Cursors.Hand;
+        _btnPause.Margin = new Padding(4, 8, 0, 8);
+        _btnPause.FlatAppearance.BorderColor = Theme.PlayerBorder;
+        _btnPause.FlatAppearance.MouseOverBackColor = Theme.PlayerControlHover;
+        _btnPause.AccessibleName = "暂停或继续播放";
+        _btnPause.Visible = false;
+        _btnPause.Click += (_, _) => PauseToggleRequested?.Invoke(this, EventArgs.Empty);
 
         ConfigureIconButton(_btnStop, VectorIconKind.Stop, "停止播放");
         _btnStop.Visible = false;
@@ -281,11 +330,12 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
 
         _controlLayout.Controls.Add(_nowPlaying, 0, 0);
         _controlLayout.Controls.Add(_btnCaption, 1, 0);
-        _controlLayout.Controls.Add(_btnStop, 2, 0);
-        _controlLayout.Controls.Add(_btnMute, 3, 0);
-        _controlLayout.Controls.Add(_volume, 4, 0);
-        _controlLayout.Controls.Add(_volumeLabel, 5, 0);
-        _controlLayout.Controls.Add(_btnFullscreen, 6, 0);
+        _controlLayout.Controls.Add(_btnPause, 2, 0);
+        _controlLayout.Controls.Add(_btnStop, 3, 0);
+        _controlLayout.Controls.Add(_btnMute, 4, 0);
+        _controlLayout.Controls.Add(_volume, 5, 0);
+        _controlLayout.Controls.Add(_volumeLabel, 6, 0);
+        _controlLayout.Controls.Add(_btnFullscreen, 7, 0);
         _controlBar.Controls.Add(_controlLayout);
     }
 
@@ -323,6 +373,8 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
             _faultIsFatal = false;
             _nowPlaying.Text = "未选择频道";
             _nowPlaying.ForeColor = Theme.PlayerMuted;
+            _btnPause.Visible = false;
+            SetPaused(false);
             _btnStop.Visible = false;
             View.Visible = false;
             _idleStage.Visible = true;
@@ -335,6 +387,8 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
             _isPlaying = true;
             RefreshNowPlayingText();
             _nowPlaying.ForeColor = Theme.PlayerText;
+            _btnPause.Visible = true;
+            SetPaused(false);
             _btnStop.Visible = true;
             View.Visible = true;
             _idleStage.Visible = false;

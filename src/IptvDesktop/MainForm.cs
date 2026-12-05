@@ -1,12 +1,10 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using IptvDesktop.Config;
 using IptvDesktop.Controls;
-using IptvDesktop.LiveCaption;
-using IptvDesktop.LiveCaption.Caption;
-using IptvDesktop.LiveCaption.Infrastructure;
-using IptvDesktop.LiveCaption.UI;
 using IptvDesktop.Models;
 using IptvDesktop.Services;
+using IptvDesktop.Subtitle;
 using IptvDesktop.UI;
 
 namespace IptvDesktop;
@@ -29,6 +27,7 @@ public partial class MainForm : Form, IMessageFilter
     private const double PlayerAreaRatio = 0.60;
 
     private readonly ContextMenuStrip _themeMenu = new();
+    private readonly ContextMenuStrip _subtitleMenu = new();
     private readonly FavoriteStore _favorites = new();
     private readonly HistoryStore _history = new();
     private bool _onlyRecent;
@@ -67,13 +66,11 @@ public partial class MainForm : Form, IMessageFilter
     private string _themeId = "light";
     private string? _themeFile;
     private bool _firstScanPrompted;
-    private LiveCaptionService? _captions;
-    private SubtitleOverlay? _captionOverlay;
-    private bool _captionRequested;
-    private int _captionFontSize = 28;
-    private int _captionDelayMs;
-    private bool _captionShowOriginal;
-    private readonly System.Windows.Forms.Timer _captionOverlayTimer = new() { Interval = 100 };
+    private SubtitleOptions _subtitleOptions = SubtitleOptionsStore.Load();
+    private SubtitleCoordinator? _subtitleCoordinator;
+    private bool _subtitleToggling;
+    private bool _subtitleWindowVisible = true;
+    private readonly System.Windows.Forms.Timer _subtitleAnchorTimer = new() { Interval = 150 };
 
     public MainForm()
     {
@@ -115,13 +112,14 @@ public partial class MainForm : Form, IMessageFilter
             _ = ApplyFilterAsync();
         };
         _playerPanel.FullscreenRequested += (_, _) => ToggleFullscreen();
+        _playerPanel.PauseToggleRequested += (_, _) => TogglePause();
         _playerPanel.StopRequested += (_, _) => StopPlayback();
         _playerPanel.CaptionToggleRequested += (_, _) => _ = ToggleCaptionAsync();
-        _playerPanel.CaptionSettingsRequested += (_, _) => ShowCaptionSettings();
-        _captionOverlayTimer.Tick += (_, _) =>
+        _playerPanel.CaptionSettingsRequested += (_, _) => ShowCaptionContextMenu();
+        _subtitleAnchorTimer.Tick += (_, _) =>
         {
-            if (_captionOverlay is { Visible: true } overlay)
-                overlay.UpdateBounds(_playerPanel.GetVideoScreenBounds());
+            if (_subtitleCoordinator is { IsEnabled: true } coord)
+                coord.UpdateVideoBounds(_playerPanel.GetVideoScreenBounds());
         };
 
         _btnRefresh.Click += (_, _) => _ = LoadCatalogAsync(forceRefresh: true);
@@ -364,7 +362,7 @@ public partial class MainForm : Form, IMessageFilter
         SetStatus("正在读取本地缓存…");
         ActiveControl = _grid;
 
-        _player = new PlayerService(_playerPanel.View);
+        _player = new PlayerService(_playerPanel.View, _subtitleOptions);
         _player.Error += (_, message) =>
         {
             if (InvokeRequired)
@@ -379,6 +377,35 @@ public partial class MainForm : Form, IMessageFilter
             else
                 HandlePlaybackStatus(info);
         };
+        _player.PauseChanged += (_, paused) =>
+        {
+            void UpdatePause()
+            {
+                _playerPanel.SetPaused(paused);
+                _subtitleCoordinator?.OnPaused(paused);
+            }
+            if (InvokeRequired)
+                BeginInvoke(UpdatePause);
+            else
+                UpdatePause();
+        };
+        _player.ChannelSwitching += (_, _) => _subtitleCoordinator?.OnChannelSwitching();
+        _player.AudioFallbackNotice += (_, message) =>
+        {
+            void Notify()
+            {
+                if (_subtitleCoordinator is { IsEnabled: true })
+                {
+                    _subtitleCoordinator.Disable();
+                    _subtitleAnchorTimer.Stop();
+                    _playerPanel.SetCaptionActive(false);
+                }
+                SetStatus($"⚠ {message}", StatusSeverity.Warning);
+                MessageBox.Show(this, message, "音频输出提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            if (InvokeRequired) BeginInvoke(Notify);
+            else Notify();
+        };
         _playerPanel.Player = _player;
 
         // 并发在后台加载本地缓存与初始化 LibVLC，窗口打开即响应，不阻塞界面。
@@ -390,6 +417,8 @@ public partial class MainForm : Form, IMessageFilter
         _results = new ConcurrentDictionary<string, CheckResult>(await resultsTask, StringComparer.OrdinalIgnoreCase);
         var settings = await settingsTask;
         var playerReady = await playerInitTask;
+
+        _playerPanel.SetCaptionButtonVisible(SubtitleOptions.IsSubtitleFeatureAvailable(_subtitleOptions));
 
         if (!playerReady)
             _playerPanel.ShowStatus("播放器初始化失败：请确认 VLC 运行库随程序一起发布。");
@@ -490,6 +519,15 @@ public partial class MainForm : Form, IMessageFilter
         ActiveControl = _grid;
     }
 
+    private void TogglePause()
+    {
+        if (_player is null || !_player.IsReady || _currentChannel is null)
+            return;
+        var paused = _player.TogglePause();
+        _playerPanel.SetPaused(paused);
+        SetStatus(paused ? $"已暂停：{_currentChannel.Name}" : $"继续播放：{_currentChannel.Name}");
+    }
+
     private void StopPlayback()
     {
         _currentChannel = null;
@@ -498,155 +536,180 @@ public partial class MainForm : Form, IMessageFilter
         _playerPanel.SetPlaybackFault(null, isFatal: false);
         _playerPanel.HideStatus();
         _player?.Stop();
-        _captions?.SetPaused(true);
-        _captionOverlay?.SetCaption("");
+        _subtitleCoordinator?.OnStopped();
         SetStatus("已停止播放");
     }
 
     private async Task ToggleCaptionAsync()
     {
-        if (_captions != null)
+        if (_subtitleToggling)
+            return;
+
+        if (_subtitleCoordinator is { IsEnabled: true } active)
         {
-            StopCaption();
+            active.Disable();
+            _subtitleAnchorTimer.Stop();
+            _playerPanel.SetCaptionActive(false);
             SetStatus("实时字幕已关闭");
             return;
         }
-        if (_captionRequested) return;
-        _captionRequested = true;
-        SetStatus("正在启动实时字幕…（首次加载识别模型需要数十秒）");
+
+        if (_player is null || !_player.IsReady || _player.AudioOutput is not { IsAttached: true } audioOutput)
+        {
+            SetStatus("实时字幕不可用：音频回调未就绪（可能已回退原生音频输出）", StatusSeverity.Warning);
+            return;
+        }
+
+        _subtitleToggling = true;
+        if (!SubtitleOptions.HasModelForLanguage(_subtitleOptions, _subtitleOptions.Speech.Language) &&
+            SubtitleOptions.HasModelForLanguage(_subtitleOptions, "en"))
+        {
+            _subtitleOptions.Speech.Language = "en";
+            SubtitleOptionsStore.Save(_subtitleOptions);
+        }
+        var langName = SubtitleOptions.GetLanguageDisplayName(_subtitleOptions.Speech.Language);
+        SetStatus($"正在加载 Whisper {langName}识别模型…");
         try
         {
-            string baseDir = AppContext.BaseDirectory;
-            var config = CaptionConfiguration.Load(Path.Combine(baseDir, "Config", "caption.json"));
-            config.Recognition.ModelPath = ResolveCaptionPath(config.Recognition.ModelPath, baseDir);
-            config.Recognition.NativeDirectory = ResolveNativeDirectory(baseDir, "whisper", "whisper.dll");
-            config.Translation.OllamaUrl = ResolveOllamaUrl(config.Translation.OllamaUrl);
-            if (!File.Exists(config.Recognition.ModelPath))
-                throw new FileNotFoundException("Whisper 模型缺失", config.Recognition.ModelPath);
-
-            _captionFontSize = config.SubtitleFontSize;
-            _captionDelayMs = config.SubtitleDelayMilliseconds;
-            _captionShowOriginal = config.ShowOriginal;
-            var service = new LiveCaptionService(config);
-            service.SubtitleReady += OnCaptionSegment;
-            service.SubtitleExpired += _ =>
+            if (_subtitleCoordinator is null)
             {
-                if (IsDisposed) return;
-                if (InvokeRequired) { BeginInvoke(() => _captionOverlay?.SetCaption("")); return; }
-                _captionOverlay?.SetCaption("");
-            };
-            service.Error += message => BeginInvoke(() => SetStatus($"字幕错误：{message}"));
-            await service.StartAsync();
-            _captions = service;
+                _subtitleCoordinator = new SubtitleCoordinator(_subtitleOptions, audioOutput);
+                _subtitleCoordinator.StatusMessage += msg =>
+                {
+                    if (!IsDisposed)
+                        BeginInvoke(() => SetStatus(msg, StatusSeverity.Warning));
+                };
+            }
 
-            _captionOverlay ??= new SubtitleOverlay();
-            _captionOverlay.SetFontSize(_captionFontSize);
-            _captionOverlay.SetCaption("");
-            _captionOverlay.Show();
-            _captionOverlay.UpdateBounds(_playerPanel.GetVideoScreenBounds());
-            _captionOverlayTimer.Start();
-            _playerPanel.SetCaptionActive(true);
-            SetStatus("实时字幕已开启");
+            _subtitleCoordinator.SubtitleWindow.SetUserVisible(_subtitleWindowVisible);
+            _subtitleCoordinator.SubtitleWindow.UpdateAnchorBounds(_playerPanel.GetVideoScreenBounds());
+            await _subtitleCoordinator.EnableAsync();
+            if (_player.IsPaused)
+                _subtitleCoordinator.OnPaused(true);
+
+            _subtitleAnchorTimer.Start();
+            _playerPanel.SetCaptionActive(true, _subtitleOptions.Speech.Language);
+            _playerPanel.ShowOsd($"实时字幕已开启（{langName}），约 5 秒后开始显示中文字幕…", 4800);
+            if (!string.IsNullOrWhiteSpace(_subtitleOptions.Translation.Endpoint) &&
+                !string.IsNullOrWhiteSpace(_subtitleOptions.Translation.Model))
+            {
+                SetStatus($"实时中文字幕已开启（{langName} · 约 5 秒后开始显示）");
+            }
         }
         catch (Exception ex)
         {
-            AppLog.Warn($"启动实时字幕失败：{ex.Message}");
-            SetStatus($"实时字幕启动失败：{ex.Message}");
-            StopCaption();
+            AppLog.Error("开启实时字幕失败", ex);
+            _subtitleCoordinator?.Disable();
+            _subtitleAnchorTimer.Stop();
+            _playerPanel.SetCaptionActive(false);
+            SetStatus($"实时字幕启动失败：{ex.Message}", StatusSeverity.Warning);
+            MessageBox.Show(this, $"实时字幕启动失败：\n{ex.Message}", "实时字幕", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         finally
         {
-            _captionRequested = false;
+            _subtitleToggling = false;
         }
     }
 
-    private void StopCaption()
+    private void ShowCaptionContextMenu()
     {
-        _captionOverlayTimer.Stop();
-        _captionOverlay?.Hide();
-        var service = _captions;
-        _captions = null;
-        _playerPanel.SetCaptionActive(false);
-        // 释放链（WASAPI 停止、Ollama 队列排空）含同步等待，绝不能在 UI 线程执行，
-        // 否则 await 回 UI 上下文的 continuation 与 GetResult 互等 → 界面永久卡死。
-        if (service is not null)
-            _ = Task.Run(() => { try { service.Dispose(); } catch { } });
-    }
+        _subtitleMenu.Items.Clear();
+        var current = SubtitleOptions.NormalizeLanguage(_subtitleOptions.Speech.Language);
 
-    private void OnCaptionSegment(CaptionSegment segment)
-    {
-        if (IsDisposed) return;
-        if (InvokeRequired) { BeginInvoke(new Action(() => OnCaptionSegment(segment))); return; }
-        _captionOverlay?.SetCaption(
-            segment.TranslatedText,
-            _captionShowOriginal ? segment.SourceText : null);
-    }
-
-    private static string ResolveCaptionPath(string path, string baseDir) =>
-        string.IsNullOrWhiteSpace(path)
-            ? path
-            : Path.IsPathRooted(path) ? path : Path.Combine(baseDir, path.Replace('/', Path.DirectorySeparatorChar));
-
-    private static string ResolveNativeDirectory(string baseDir, string kind, string marker)
-    {
-        foreach (var relative in new[]
+        void AddLangItem(string code, string label)
         {
-            Path.Combine("Native", kind),
-            Path.Combine("Native", kind, "build", "bin", "Release"),
-        })
-        {
-            string dir = Path.Combine(baseDir, relative);
-            if (File.Exists(Path.Combine(dir, marker))) return dir;
+            bool hasModel = SubtitleOptions.HasModelForLanguage(_subtitleOptions, code);
+            var text = hasModel ? label : $"{label}（未放置模型）";
+            var item = new ToolStripMenuItem(text) { Checked = current == code };
+            item.Click += (_, _) => _ = SwitchSubtitleLanguageAsync(code);
+            _subtitleMenu.Items.Add(item);
         }
-        return Path.Combine(baseDir, "Native", kind, "build", "bin", "Release");
+
+        AddLangItem("en", "识别语言：英文 (en · base.en)");
+        AddLangItem("ja", "识别语言：日语 (ja · small)");
+        AddLangItem("ko", "识别语言：韩语 (ko · small)");
+        _subtitleMenu.Items.Add(new ToolStripSeparator());
+        _subtitleMenu.Items.Add("字幕与翻译设置…", null, (_, _) => ShowCaptionSettings());
+
+        _subtitleMenu.Show(Cursor.Position);
     }
 
-    private static string ResolveOllamaUrl(string url) =>
-        string.IsNullOrWhiteSpace(url) ? "http://127.0.0.1:11434" : url.TrimEnd('/') + "/";
-
-    private static string ResolveNativeFile(string baseDir, string kind, string fileName)
+    private async Task SwitchSubtitleLanguageAsync(string languageCode)
     {
-        foreach (var relative in new[]
+        var normalized = SubtitleOptions.NormalizeLanguage(languageCode);
+        var langName = SubtitleOptions.GetLanguageDisplayName(normalized);
+        if (_subtitleToggling)
+            return;
+
+        if (!SubtitleOptions.HasModelForLanguage(_subtitleOptions, normalized))
         {
-            Path.Combine("Native", kind, fileName),
-            Path.Combine("Native", kind, "build", "bin", "Release", fileName),
-        })
-        {
-            string path = Path.Combine(baseDir, relative);
-            if (File.Exists(path)) return path;
+            var needed = normalized == "en" ? _subtitleOptions.Speech.ModelPath : _subtitleOptions.Speech.MultilingualModelPath;
+            SetStatus($"缺少{langName}识别模型：{needed}", StatusSeverity.Warning);
+            MessageBox.Show(
+                this,
+                $"当前未找到{langName}识别模型：{needed}\n\n请将日韩语字幕扩展包中的 Models 目录复制到程序根目录后重试。",
+                "缺少语音模型",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            return;
         }
-        return Path.Combine(baseDir, "Native", kind, "build", "bin", "Release", fileName);
+
+        _subtitleOptions.Speech.Language = normalized;
+        SubtitleOptionsStore.Save(_subtitleOptions);
+
+        if (_subtitleCoordinator is null || !_subtitleCoordinator.IsEnabled)
+        {
+            SetStatus($"字幕识别语言已切换为：{langName}（开启字幕时生效）");
+            _playerPanel.ShowOsd($"已选择{langName}字幕识别", 2400);
+            return;
+        }
+
+        _subtitleToggling = true;
+        SetStatus($"正在切换字幕语言至 {langName}…");
+        try
+        {
+            await _subtitleCoordinator.SwitchLanguageAsync(normalized);
+            _playerPanel.SetCaptionActive(true, normalized);
+            _playerPanel.ShowOsd($"已切换为{langName}识别，约 5 秒后更新字幕…", 4200);
+            SetStatus($"实时中文字幕已切换为：{langName}");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error($"切换字幕语言失败 ({normalized})", ex);
+            SetStatus($"切换字幕语言失败：{ex.Message}", StatusSeverity.Warning);
+            MessageBox.Show(this, $"切换字幕语言失败：\n{ex.Message}", "实时字幕", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            _subtitleToggling = false;
+        }
     }
 
     private void ShowCaptionSettings()
     {
-        var control = new CaptionSettingsControl();
-        control.LoadSettings(_captionFontSize, _captionDelayMs, _captionShowOriginal);
-        using var dialog = new Form
-        {
-            Text = "字幕设置",
-            Width = 360,
-            Height = 220,
-            StartPosition = FormStartPosition.CenterParent,
-            FormBorderStyle = FormBorderStyle.FixedDialog,
-            MaximizeBox = false,
-            MinimizeBox = false,
-        };
-        var ok = new Button { Text = "确定", DialogResult = DialogResult.OK, Dock = DockStyle.Bottom };
-        var cancel = new Button { Text = "取消", DialogResult = DialogResult.Cancel, Dock = DockStyle.Bottom };
-        dialog.Controls.Add(control);
-        dialog.Controls.Add(ok);
-        dialog.Controls.Add(cancel);
-        dialog.AcceptButton = ok;
-        dialog.CancelButton = cancel;
-        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        var prevLang = SubtitleOptions.NormalizeLanguage(_subtitleOptions.Speech.Language);
+        using var dialog = new SubtitleSettingsDialog(_subtitleOptions, _subtitleWindowVisible);
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+            return;
 
-        _captionFontSize = control.FontSizeValue;
-        _captionDelayMs = control.DelayMilliseconds;
-        _captionShowOriginal = control.ShowOriginal;
-        _captionOverlay?.SetFontSize(_captionFontSize);
-        _captions?.SetCaptionDelay(_captionDelayMs);
-        SetStatus("字幕设置已更新");
+        dialog.ApplyTo(_subtitleOptions);
+        SubtitleOptionsStore.Save(_subtitleOptions);
+        _subtitleWindowVisible = dialog.ShowSubtitleWindow;
+
+        _player?.UpdateSubtitleOptions(_subtitleOptions);
+        if (_subtitleCoordinator is not null)
+        {
+            _subtitleCoordinator.ApplyDisplayOptions();
+            _subtitleCoordinator.SubtitleWindow.SetUserVisible(_subtitleWindowVisible);
+            if (dialog.ResetPositionRequested)
+                _subtitleCoordinator.SubtitleWindow.ResetCustomPosition(_playerPanel.GetVideoScreenBounds());
+
+            var newLang = SubtitleOptions.NormalizeLanguage(_subtitleOptions.Speech.Language);
+            if (newLang != prevLang)
+                _ = SwitchSubtitleLanguageAsync(newLang);
+        }
+
+        SetStatus("实时字幕与翻译设置已保存");
     }
 
     protected override void OnKeyDown(KeyEventArgs e)
@@ -780,6 +843,7 @@ public partial class MainForm : Form, IMessageFilter
         Application.RemoveMessageFilter(this);
         NetworkStatus.Changed -= OnNetworkAvailabilityChanged;
         _themeMenu.Dispose();
+        _subtitleMenu.Dispose();
         // 防抖窗口内的最近观看也要落盘；设置统一走增量写，不整体覆盖。
         _history.Flush();
         AppSettingsStore.Update(s =>
@@ -800,9 +864,9 @@ public partial class MainForm : Form, IMessageFilter
                 s.WindowStateSaved = (int)WindowState;
             }
         });
-        StopCaption();
-        _captionOverlayTimer.Dispose();
-        _captionOverlay?.Dispose();
+        _subtitleAnchorTimer.Stop();
+        _subtitleAnchorTimer.Dispose();
+        _subtitleCoordinator?.Disable();
         _checkCts?.Cancel();
         _loadCts?.Cancel();
         _logoCts?.Cancel();
@@ -811,9 +875,8 @@ public partial class MainForm : Form, IMessageFilter
         // 给在飞的测活/台标/筛选任务一点收尾时间，避免它们用到已 Dispose 的 HttpClient。
         Thread.Sleep(300);
         _player?.Dispose();
+        _subtitleCoordinator?.Dispose();
         _httpClient.Dispose();
-        // 主程序退出才终止常驻 whisper worker（开关字幕不释放）。
-        IptvDesktop.LiveCaption.Recognition.WhisperProcessService.Shutdown();
         _watchdog.Dispose();
         base.OnFormClosing(e);
     }
@@ -1197,9 +1260,7 @@ public partial class MainForm : Form, IMessageFilter
             _history.Add(channel.Key, channel.Name);
             _hasPlaybackFault = false;
             _isChannelActive = true;
-            _captions?.SwitchChannel();
-            _captions?.SetPaused(false);
-            _captionOverlay?.SetCaption("");
+            _subtitleCoordinator?.OnChannelSwitching();
             _playerPanel.SetPlaybackFault(null, isFatal: false);
             _playerPanel.HideStatus();
             _playerPanel.SetNowPlaying(channel);

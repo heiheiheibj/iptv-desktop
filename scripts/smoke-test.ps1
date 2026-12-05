@@ -1,9 +1,11 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $root 'publish\app\IptvDesktop.exe'
+$exe = Join-Path $root 'publish\IPTV-字幕版\IptvDesktop.exe'
+if (-not (Test-Path $exe)) { $exe = Join-Path $root 'publish\IPTV-纯净版\IptvDesktop.exe' }
 
 if (-not (Test-Path $exe)) { throw "Missing published app: $exe" }
-if (-not (Test-Path (Join-Path $root 'publish\app\vlc\libvlc.dll'))) {
+$vlcCheck = Join-Path (Split-Path -Parent $exe) 'vlc\libvlc.dll'
+if (-not (Test-Path $vlcCheck)) {
     Write-Warning 'VLC runtime missing; embedded player check skipped.'
 }
 

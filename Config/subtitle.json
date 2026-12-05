@@ -1,0 +1,41 @@
+{
+  "Audio": {
+    "SampleRate": 48000,
+    "Channels": 2,
+    "TargetBufferMs": 150,
+    "MaxBufferMs": 500,
+    "AudioSyncOffsetMs": 0,
+    "SubtitleOffsetMs": 0,
+    "ExportDebugWav": false,
+    "DebugWavSeconds": 15
+  },
+  "Speech": {
+    "Language": "en",
+    "ModelPath": "Models/ggml-base.en.bin",
+    "MultilingualModelPath": "Models/ggml-small.bin",
+    "WhisperThreads": 6,
+    "RmsSpeechThreshold": 0.015,
+    "MinSpeechMs": 1800,
+    "SilenceSplitMs": 380,
+    "MaxChunkMs": 6000,
+    "OverlapMs": 300,
+    "MaxQueuedChunks": 2
+  },
+  "Translation": {
+    "Endpoint": "http://127.0.0.1:11434",
+    "ApiKey": "",
+    "Model": "hy-mt3:latest",
+    "TimeoutSeconds": 10,
+    "TargetLanguage": "简体中文"
+  },
+  "Subtitle": {
+    "FontFamily": "Microsoft YaHei",
+    "FontSize": 24,
+    "TextColor": "White",
+    "BackgroundOpacity": 0.70,
+    "MinDisplayMs": 2500,
+    "MaxDisplayMs": 6000,
+    "MaxLines": 2,
+    "ClickThrough": true
+  }
+}
