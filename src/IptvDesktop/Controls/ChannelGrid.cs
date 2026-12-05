@@ -38,6 +38,7 @@ public sealed class ChannelGrid : DataGridView
     public event EventHandler? ShowAllRequested;
     public event EventHandler? RetryRequested;
     public event EventHandler<Channel>? FavoriteToggleRequested;
+    public event EventHandler<Channel>? ScheduledRecordRequested;
     public event EventHandler<Channel>? ChannelDetailsRequested;
 
     protected override bool ShowFocusCues => true;
@@ -118,6 +119,11 @@ public sealed class ChannelGrid : DataGridView
                 FavoriteToggleRequested?.Invoke(this, ch);
         });
         _menu.Items.Add(_favoriteMenu);
+        _menu.Items.Add("定时录制此频道…", null, (_, _) =>
+        {
+            if (CurrentChannel() is { } ch)
+                ScheduledRecordRequested?.Invoke(this, ch);
+        });
         _menu.Opening += (_, _) =>
         {
             var channel = CurrentChannel();

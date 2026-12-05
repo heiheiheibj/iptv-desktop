@@ -13,6 +13,7 @@ public partial class MainForm
     private ActionButton _btnStop = null!;
     private ActionButton _btnSummary = null!;
     private ActionButton _btnTheme = null!;
+    private ActionButton _btnScheduledRecord = null!;
     private ActionButton _btnFavorites = null!;
     private ActionButton _btnRecent = null!;
     private ActionButton _btnImport = null!;
@@ -121,7 +122,8 @@ public partial class MainForm
         _btnCheck = new ActionButton("开始测活", VectorIconKind.Check, Theme.Online, Theme.OnAccentText, Theme.OnlineHover, Theme.Online);
         _btnStop = new ActionButton("停止", VectorIconKind.Stop, Theme.ErrorBg, Theme.ErrorText, Theme.ErrorHover, Theme.ErrorBg) { Enabled = false };
         _btnSummary = new ActionButton("分类统计", VectorIconKind.Summary, Theme.SurfaceMuted, Theme.TextSecondary, Theme.SurfaceHover, Theme.Border) { Visible = false };
-        _btnTheme = new ActionButton("皮肤", VectorIconKind.Palette, Theme.PrimarySoft, Theme.Primary, Theme.SelectionBg, Theme.PrimarySoft);
+        _btnTheme = new ActionButton("皮肤", VectorIconKind.Palette, Theme.PrimarySoft, Theme.Primary, Theme.SelectionBg, Theme.PrimarySoft) { Visible = false };
+        _btnScheduledRecord = new ActionButton("定时录制", VectorIconKind.Gauge, Theme.PrimarySoft, Theme.Primary, Theme.SelectionBg, Theme.PrimarySoft);
         _btnFavorites = new ActionButton("收藏", VectorIconKind.Star, Theme.SurfaceMuted, Theme.WarningText, Theme.SurfaceHover, Theme.Border);
         _btnRecent = new ActionButton("最近", VectorIconKind.Tv, Theme.SurfaceMuted, Theme.TextSecondary, Theme.SurfaceHover, Theme.Border);
         _btnImport = new ActionButton("片源管理", VectorIconKind.Refresh, Theme.SurfaceMuted, Theme.TextSecondary, Theme.SurfaceHover, Theme.Border);
@@ -152,6 +154,7 @@ public partial class MainForm
         actionsFlow.Controls.Add(_btnStop);
         actionsFlow.Controls.Add(_btnSummary);
         actionsFlow.Controls.Add(_btnTheme);
+        actionsFlow.Controls.Add(_btnScheduledRecord);
         actionsFlow.Controls.Add(_btnFavorites);
         actionsFlow.Controls.Add(_btnRecent);
         actionsFlow.Controls.Add(_btnImport);

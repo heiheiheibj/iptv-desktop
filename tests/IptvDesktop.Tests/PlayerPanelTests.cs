@@ -380,4 +380,44 @@ public class PlayerPanelTests
             owner.Close();
         }
     }
+
+    [Fact]
+    public void ScheduledRecordStore_ValidatesFutureStartTime_AndPopsDueTasksInOrder()
+    {
+        var now = new DateTime(2026, 12, 5, 22, 0, 0);
+        Assert.False(IptvDesktop.Services.ScheduledRecordStore.TryValidateStartTime(now, now, out _));
+        Assert.False(IptvDesktop.Services.ScheduledRecordStore.TryValidateStartTime(now.AddSeconds(-1), now, out _));
+        Assert.True(IptvDesktop.Services.ScheduledRecordStore.TryValidateStartTime(now.AddSeconds(1), now, out _));
+
+        var store = new IptvDesktop.Services.ScheduledRecordStore();
+        var laterTask = new IptvDesktop.Models.ScheduledRecordTask
+        {
+            Id = "t2",
+            Channel = new IptvDesktop.Models.Channel { Id = "c2", Name = "Ch2", Url = "https://a/2.m3u8" },
+            StartAtLocal = now.AddMinutes(10),
+            DurationMinutes = 20,
+            PostAction = IptvDesktop.Models.ScheduledPostAction.CloseApp
+        };
+        var earlierTask = new IptvDesktop.Models.ScheduledRecordTask
+        {
+            Id = "t1",
+            Channel = new IptvDesktop.Models.Channel { Id = "c1", Name = "Ch1", Url = "https://a/1.m3u8" },
+            StartAtLocal = now.AddMinutes(2),
+            DurationMinutes = 15,
+            PostAction = IptvDesktop.Models.ScheduledPostAction.ShutdownPc
+        };
+
+        store.AddOrUpdate(laterTask);
+        store.AddOrUpdate(earlierTask);
+        Assert.Equal(2, store.Count);
+
+        Assert.Null(store.PopNextDue(now.AddMinutes(1)));
+        var due = store.PopNextDue(now.AddMinutes(3));
+        Assert.NotNull(due);
+        Assert.Equal("t1", due!.Id);
+        Assert.Equal(1, store.Count);
+
+        Assert.True(store.Remove("t2"));
+        Assert.Equal(0, store.Count);
+    }
 }

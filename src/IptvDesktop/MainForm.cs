@@ -20,6 +20,8 @@ public partial class MainForm : Form
     private readonly HashSet<string> _failedUrlsForChannel = new(StringComparer.OrdinalIgnoreCase);
     private readonly FavoriteStore _favorites = new();
     private readonly HistoryStore _history = new();
+    private readonly ScheduledRecordStore _scheduledStore = new();
+    private readonly System.Windows.Forms.Timer _scheduleTimer = new() { Interval = 1000 };
     private readonly HttpClient _httpClient = CatalogService.CreateHttpClient();
     private readonly EpgService _epg;
     private readonly List<Channel> _view = new();
@@ -44,6 +46,7 @@ public partial class MainForm : Form
     private bool _hasPlaybackFault;
     private bool _isChannelActive;
     private bool _isAutoFailingOver;
+    private bool _isLaunchingScheduledTask;
     private string _themeId = "light";
     private string? _themeFile;
     private bool _firstScanPrompted;
@@ -120,6 +123,7 @@ public partial class MainForm : Form
 
         _filterPanel.Changed += (_, _) => _ = ApplyFilterAsync();
         _grid.ChannelActivated += (_, channel) => _ = PlayChannelAsync(channel);
+        _grid.ScheduledRecordRequested += (_, channel) => CreateScheduledRecording(channel);
         _grid.ChannelDetailsRequested += (_, channel) => ShowChannelDetails(channel);
         _grid.ShowAllRequested += (_, _) =>
         {
@@ -172,7 +176,9 @@ public partial class MainForm : Form
         _btnStop.Click += (_, _) => _checkController.StopScan();
         _btnSummary.Click += (_, _) => ShowSummary();
         _btnTheme.Click += (_, _) => ShowThemeMenu();
+        _btnScheduledRecord.Click += (_, _) => OpenScheduledRecordsManager();
         _btnImport.Click += (_, _) => ShowImportMenu();
+        _scheduleTimer.Tick += (_, _) => _ = CheckDueScheduledTasksAsync();
         _btnExport.Click += (_, _) => ExportCurrentPlaylist();
         _btnPerfCheck.Click += (_, _) => _ = _captionController.RunPerformanceCheckAsync(
             _player, _btnPerfCheck, visible => _playerPanel.SetCaptionButtonVisible(visible));
@@ -404,6 +410,10 @@ public partial class MainForm : Form
             }
         }
 
+        _scheduledStore.Load();
+        UpdateScheduledButtonText();
+        _scheduleTimer.Start();
+
         BeginInvoke(() => _ = RunFirstLaunchOnboardingAsync());
     }
 
@@ -605,6 +615,8 @@ public partial class MainForm : Form
         });
 
         _fullscreen.Dispose();
+        _scheduleTimer.Stop();
+        _scheduleTimer.Dispose();
         _recordingController.Dispose();
         _captionController.Dispose();
         _catalogController.CancelAll();
@@ -1067,6 +1079,121 @@ public partial class MainForm : Form
 
         _playerPanel.ShowOsd($"已截图：{Path.GetFileName(path)}", 2400);
         SetStatus($"画面截图已保存：{path}", AppStatusSeverity.Playing);
+    }
+
+    private void CreateScheduledRecording(Channel channel)
+    {
+        using var dialog = new ScheduledRecordDialog(channel);
+        if (dialog.ShowDialog(this) != DialogResult.OK || dialog.ResultTask is null)
+            return;
+
+        _scheduledStore.AddOrUpdate(dialog.ResultTask);
+        UpdateScheduledButtonText();
+        SetStatus($"已预约定时录制：{channel.Name} · {dialog.ResultTask.StartAtLocal:MM-dd HH:mm:ss}（{dialog.ResultTask.DurationMinutes} 分钟，{ScheduledRecordTask.FormatPostAction(dialog.ResultTask.PostAction)}）");
+    }
+
+    private void OpenScheduledRecordsManager()
+    {
+        if (_scheduledStore.Count == 0)
+        {
+            MessageBox.Show(
+                this,
+                "当前没有定时录制任务。\n\n请在中间频道列表中选择一个电视台，点击鼠标右键 →「定时录制此频道…」，即可设置开始时间、录制时长以及录完是否自动关闭软件或关电脑。",
+                "定时录制",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            return;
+        }
+
+        using var dlg = new ScheduledTasksDialog(_scheduledStore, UpdateScheduledButtonText);
+        dlg.ShowDialog(this);
+        UpdateScheduledButtonText();
+    }
+
+    private void UpdateScheduledButtonText()
+    {
+        if (_btnScheduledRecord.IsDisposed)
+            return;
+        var count = _scheduledStore.Count;
+        _btnScheduledRecord.Text = count > 0 ? $"定时录制 ({count})" : "定时录制";
+        _btnScheduledRecord.Invalidate();
+    }
+
+    private async Task CheckDueScheduledTasksAsync()
+    {
+        if (IsDisposed || _isLaunchingScheduledTask)
+            return;
+
+        var task = _scheduledStore.PopNextDue(DateTime.Now);
+        if (task is null)
+            return;
+
+        _isLaunchingScheduledTask = true;
+        try
+        {
+            UpdateScheduledButtonText();
+            SetStatus($"● 定时录制到点启动：{task.Channel.Name}（计划 {task.DurationMinutes} 分钟）", AppStatusSeverity.Playing);
+            if (!_fullscreen.IsFullscreen)
+                _grid.SelectChannel(task.Channel);
+            await PlayChannelAsync(task.Channel);
+            if (!IsDisposed)
+            {
+                _recordingController.StartScheduled(
+                    task.Channel,
+                    _player?.NetworkCachingMs ?? PlayerService.DefaultNetworkCachingMs,
+                    task.DurationMinutes,
+                    () => ExecuteScheduledPostAction(task.PostAction));
+            }
+        }
+        finally
+        {
+            _isLaunchingScheduledTask = false;
+        }
+    }
+
+    private void ExecuteScheduledPostAction(ScheduledPostAction action)
+    {
+        if (IsDisposed || action == ScheduledPostAction.None)
+            return;
+
+        if (action == ScheduledPostAction.CloseApp)
+        {
+            SetStatus("定时录制已完成，正在自动关闭软件…");
+            var closeTimer = new System.Windows.Forms.Timer { Interval = 1200 };
+            closeTimer.Tick += (_, _) =>
+            {
+                closeTimer.Stop();
+                closeTimer.Dispose();
+                if (!IsDisposed)
+                    Close();
+            };
+            closeTimer.Start();
+            return;
+        }
+
+        if (action == ScheduledPostAction.ShutdownPc)
+        {
+            using var countdown = new ShutdownCountdownDialog();
+            if (countdown.ShowDialog(this) != DialogResult.OK)
+            {
+                SetStatus("已取消定时录完自动关机");
+                return;
+            }
+
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("shutdown", "/s /t 5")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                });
+                Close();
+            }
+            catch (Exception ex)
+            {
+                SetStatus($"自动关机命令执行失败：{ex.Message}", AppStatusSeverity.Warning);
+            }
+        }
     }
 
     private void ShowImportMenu()

@@ -22,6 +22,7 @@ internal sealed class RecordingController : IDisposable
     private string _directory = string.Empty;
     private bool _convertToMp4;
     private TimeSpan? _timedStopDuration;
+    private Action? _scheduledCompletionCallback;
     private bool _stalledWarned;
     private long _lastDiskCheckTick;
     private bool _disposed;
@@ -102,12 +103,39 @@ internal sealed class RecordingController : IDisposable
             return;
         }
 
+        _scheduledCompletionCallback = null;
+        StartCore(channel, networkCachingMs, $"● 开始录像：{channel.Name}", $"● 正在录像：{channel.Name}");
+    }
+
+    public bool StartScheduled(Channel channel, int networkCachingMs, int durationMinutes, Action onCompleted)
+    {
+        if (_disposed)
+            return false;
+
+        if (_service.IsRecording)
+            Stop(silentIfIdle: true);
+
+        var clamped = Math.Clamp(durationMinutes, 1, 600);
+        _timedStopDuration = TimeSpan.FromMinutes(clamped);
+        _playerPanel.SetTimedRecordMinutes(clamped);
+        _scheduledCompletionCallback = onCompleted;
+
+        return StartCore(
+            channel,
+            networkCachingMs,
+            $"● 已启动定时录像：{channel.Name}（{clamped} 分钟）",
+            $"● 定时录像中：{channel.Name}（计划 {clamped} 分钟）");
+    }
+
+    private bool StartCore(Channel channel, int networkCachingMs, string osdText, string statusPrefix)
+    {
         var freeBytes = RecordingService.GetAvailableDiskBytes(EffectiveDirectory);
         if (freeBytes < MinFreeDiskBytes)
         {
+            _scheduledCompletionCallback = null;
             _playerPanel.ShowOsd("磁盘可用空间不足 500 MB，无法开始录像", 3000);
             _setStatus("磁盘可用空间不足 500 MB，请清理空间或更换录像目录", AppStatusSeverity.Warning, false);
-            return;
+            return false;
         }
 
         try
@@ -117,20 +145,24 @@ internal sealed class RecordingController : IDisposable
             var outputPath = _service.Start(channel, _directory, networkCachingMs);
             _uiTimer.Start();
             RefreshUi();
-            _playerPanel.ShowOsd($"● 开始录像：{channel.Name}", 2400);
-            _setStatus($"● 正在录像：{channel.Name} → {outputPath}", AppStatusSeverity.Normal, false);
+            _playerPanel.ShowOsd(osdText, 2400);
+            _setStatus($"{statusPrefix} → {outputPath}", AppStatusSeverity.Normal, false);
+            return true;
         }
         catch (Exception ex)
         {
+            _scheduledCompletionCallback = null;
             _uiTimer.Stop();
             ResetUi();
             _playerPanel.ShowOsd($"录像启动失败：{ex.Message}", 3200);
             _setStatus($"录像失败：{ex.Message}", AppStatusSeverity.Error, false);
+            return false;
         }
     }
 
     public RecordingResult? Stop(bool silentIfIdle = true)
     {
+        _scheduledCompletionCallback = null;
         _uiTimer.Stop();
         var result = _service.Stop();
         ResetUi();
@@ -234,7 +266,7 @@ internal sealed class RecordingController : IDisposable
         }
     }
 
-    private void FinalizeAndNotify(RecordingResult result)
+    private void FinalizeAndNotify(RecordingResult result, Action? onFinished = null)
     {
         if (!_disposed &&
             _convertToMp4 &&
@@ -259,6 +291,7 @@ internal sealed class RecordingController : IDisposable
                         if (_disposed) return;
                         NotifySaved(updated);
                         RevealSavedRecording(updated);
+                        onFinished?.Invoke();
                     });
                 }
                 catch { }
@@ -268,6 +301,7 @@ internal sealed class RecordingController : IDisposable
 
         NotifySaved(result);
         RevealSavedRecording(result);
+        onFinished?.Invoke();
     }
 
     private void NotifySaved(RecordingResult result)
@@ -305,13 +339,19 @@ internal sealed class RecordingController : IDisposable
 
         if (_timedStopDuration is { } limit && elapsed >= limit)
         {
+            var onFinished = _scheduledCompletionCallback;
+            _scheduledCompletionCallback = null;
             _uiTimer.Stop();
             var result = _service.Stop();
             ResetUi();
             if (result is not null)
             {
                 _playerPanel.ShowOsd($"定时录像已完成（{(int)limit.TotalMinutes} 分钟）", 3200);
-                FinalizeAndNotify(result);
+                FinalizeAndNotify(result, onFinished);
+            }
+            else
+            {
+                onFinished?.Invoke();
             }
             return;
         }
