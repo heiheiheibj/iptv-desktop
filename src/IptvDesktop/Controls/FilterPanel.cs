@@ -6,6 +6,7 @@ namespace IptvDesktop.Controls;
 public sealed class FilterCriteria
 {
     public string Query { get; set; } = string.Empty;
+    public bool IgnoreCountries { get; set; }
     public HashSet<string> Countries { get; } = new(StringComparer.OrdinalIgnoreCase);
     public HashSet<string> Categories { get; } = new(StringComparer.OrdinalIgnoreCase);
     public HashSet<string> Languages { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -16,6 +17,7 @@ public sealed class FilterCriteria
     /// <summary>延迟上限（毫秒，含）；null 表示不限。</summary>
     public long? LatencyMax { get; set; }
     public bool OnlyOnline { get; set; }
+    public bool OnlyCustomImported { get; set; }
     public bool SortByLatency { get; set; }
 }
 
@@ -92,7 +94,16 @@ public sealed class FilterPanel : UserControl
         _statusPills = new Button[statusOptions.Length];
         table.Controls.Add(BuildStatusPillRow(statusOptions), 0, 8);
 
-        ConfigureCombo(_latency, new object[] { "全部延迟", "0 - 100 ms", "101 - 300 ms", "301 - 1000 ms", "1001 - 3000 ms", "3000 ms 以上" });
+        ConfigureCombo(_latency, new object[]
+        {
+            "全部",
+            "100ms以内",
+            "300ms以内",
+            "500ms以内",
+            "1000ms以内",
+            "2000ms以内",
+            "2000ms以上"
+        });
         table.Controls.Add(BuildLatencyRow(), 0, 9);
 
         var options = new FlowLayoutPanel
@@ -166,10 +177,11 @@ public sealed class FilterPanel : UserControl
         switch (_latency.SelectedIndex)
         {
             case 1: criteria.LatencyMin = 0; criteria.LatencyMax = 100; break;
-            case 2: criteria.LatencyMin = 101; criteria.LatencyMax = 300; break;
-            case 3: criteria.LatencyMin = 301; criteria.LatencyMax = 1000; break;
-            case 4: criteria.LatencyMin = 1001; criteria.LatencyMax = 3000; break;
-            case 5: criteria.LatencyMin = 3001; criteria.LatencyMax = null; break;
+            case 2: criteria.LatencyMin = 0; criteria.LatencyMax = 300; break;
+            case 3: criteria.LatencyMin = 0; criteria.LatencyMax = 500; break;
+            case 4: criteria.LatencyMin = 0; criteria.LatencyMax = 1000; break;
+            case 5: criteria.LatencyMin = 0; criteria.LatencyMax = 2000; break;
+            case 6: criteria.LatencyMin = 2001; criteria.LatencyMax = null; break;
         }
         AddChecked(_countries, criteria.Countries);
         AddChecked(_categories, criteria.Categories);

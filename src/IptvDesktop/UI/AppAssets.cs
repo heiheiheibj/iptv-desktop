@@ -19,7 +19,8 @@ public enum VectorIconKind
     Tv,
     Palette,
     Star,
-    Export
+    Export,
+    Gauge
 }
 
 public static class AppAssets
@@ -295,6 +296,17 @@ public static class AppAssets
                 g.DrawLine(pen, x + w * 0.38f, y + h * 0.14f, x + w * 0.50f, y + h * 0.26f);
                 g.DrawLine(pen, x + w * 0.62f, y + h * 0.14f, x + w * 0.50f, y + h * 0.26f);
                 g.DrawLine(pen, x + w * 0.34f, y + h * 0.88f, x + w * 0.66f, y + h * 0.88f);
+                break;
+            }
+            case VectorIconKind.Gauge:
+            {
+                var r = Math.Min(w, h) * 0.38f;
+                var cx = x + w / 2f;
+                var cy = y + h * 0.62f;
+                g.DrawArc(pen, cx - r, cy - r, r * 2, r * 2, 180, 180);
+                g.DrawLine(pen, cx, cy, cx + r * 0.55f, cy - r * 0.55f);
+                var dotR = Math.Max(1.4f, r * 0.16f);
+                g.FillEllipse(brush, cx - dotR, cy - dotR, dotR * 2, dotR * 2);
                 break;
             }
         }

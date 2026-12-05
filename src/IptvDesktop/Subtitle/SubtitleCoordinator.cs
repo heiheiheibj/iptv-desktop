@@ -21,6 +21,7 @@ public sealed class SubtitleCoordinator : IDisposable
     private SpeechRecognitionWorker? _speechWorker;
     private TranslationWorker? _translationWorker;
     private long _generationId;
+    private long _latestFinalizedSeq;
     private volatile bool _enabled;
     private volatile bool _paused;
     private volatile bool _disposed;
@@ -42,6 +43,8 @@ public sealed class SubtitleCoordinator : IDisposable
     public long CurrentGenerationId => Volatile.Read(ref _generationId);
     public SubtitleOptions Options => _options;
     public SubtitleForm SubtitleWindow => _subtitleForm;
+    public event Action<string>? SubtitleCommitted;
+    public event Action<string, string>? SubtitleFinalizedPair;
 
     public event Action<string>? StatusMessage;
 
@@ -74,7 +77,16 @@ public sealed class SubtitleCoordinator : IDisposable
                     AppLog.Info("[Subtitle] OldGenerationDiscarded (before EnqueueTranslate)");
                 return;
             }
-            translationWorker.Enqueue(u.EnglishText, u.GenerationId);
+            if (u.IsPartial)
+            {
+                if (u.UtteranceSeq > 0 && u.UtteranceSeq < Volatile.Read(ref _latestFinalizedSeq))
+                    return;
+            }
+            else if (u.UtteranceSeq > 0)
+            {
+                Volatile.Write(ref _latestFinalizedSeq, u.UtteranceSeq);
+            }
+            translationWorker.Enqueue(u.EnglishText, u.GenerationId, u.IsPartial, u.UtteranceSeq);
         };
         speechWorker.WorkerError += msg => StatusMessage?.Invoke(msg);
 
@@ -125,6 +137,7 @@ public sealed class SubtitleCoordinator : IDisposable
     public long NextGeneration()
     {
         long gen = Interlocked.Increment(ref _generationId);
+        Volatile.Write(ref _latestFinalizedSeq, 0);
         AppLog.Info($"[Subtitle] GenerationId -> {gen}");
         return gen;
     }
@@ -193,8 +206,20 @@ public sealed class SubtitleCoordinator : IDisposable
             return;
         }
 
-        _subtitleForm.ShowSubtitle(item.ChineseText);
-        AppLog.Info("[Subtitle] Displayed");
+        if (item.IsPartial && item.UtteranceSeq > 0 && item.UtteranceSeq < Volatile.Read(ref _latestFinalizedSeq))
+            return;
+
+        bool immediate = item.IsPartial || item.IsStreamingChunk || _options.Speech.StreamingPreview;
+        var displayText = _options.Subtitle.ShowBilingual && !string.IsNullOrWhiteSpace(item.SourceText)
+            ? $"{item.SourceText.Trim()}\n{item.ChineseText}"
+            : item.ChineseText;
+        _subtitleForm.ShowSubtitle(displayText, immediate);
+        if (!item.IsPartial && !item.IsStreamingChunk && !string.IsNullOrWhiteSpace(item.ChineseText))
+        {
+            SubtitleCommitted?.Invoke(item.ChineseText);
+            SubtitleFinalizedPair?.Invoke(item.SourceText ?? string.Empty, item.ChineseText);
+        }
+        AppLog.Info($"[Subtitle] Displayed{(immediate ? " (Immediate)" : string.Empty)}");
     }
 
     public void Dispose()

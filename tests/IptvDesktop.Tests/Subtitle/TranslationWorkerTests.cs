@@ -64,6 +64,38 @@ public class TranslationWorkerTests
     }
 
     [Fact]
+    public async Task HttpTranslator_StreamsSseDeltas_AndSkipsPartialContextCommit()
+    {
+        var ssePayload =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n" +
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\\n世界\"}}]}\n\n" +
+            "data: [DONE]\n\n";
+        var handler = new StubHttpHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(ssePayload, Encoding.UTF8, "text/event-stream")
+        }));
+
+        using var translator = new HttpTranslator(new SubtitleOptions.TranslationOptions
+        {
+            Endpoint = "https://api.example.com/v1/chat/completions",
+            Model = "gpt-test",
+            StreamOutput = true,
+            TimeoutSeconds = 5
+        }, handler);
+
+        var deltas = new List<string>();
+        var result = await translator.TranslateAsync("Hello world.", isPartial: true, d => deltas.Add(d), CancellationToken.None);
+        Assert.Contains("你好", result);
+        Assert.Contains("世界", result);
+        Assert.NotEmpty(deltas);
+
+        // Partial translation must NOT commit pronoun context to next utterance.
+        await translator.TranslateAsync("Next utterance.", isPartial: false, null, CancellationToken.None);
+        Assert.Equal(2, handler.RequestBodies.Count);
+        Assert.DoesNotContain("前文参考", handler.RequestBodies[1]);
+    }
+
+    [Fact]
     public async Task HttpTranslator_HandlesHttpErrorTimeoutAndMissingConfigGracefully()
     {
         using var unconfigured = new HttpTranslator(new SubtitleOptions.TranslationOptions());
@@ -134,6 +166,57 @@ public class TranslationWorkerTests
         worker.Enqueue("stale", 1);
         await Task.Delay(50);
         Assert.Equal(2, outputs.Count);
+    }
+
+    [Fact]
+    public async Task TranslationWorker_ShieldsFinalizedUtterance_FromStalePartialOverwrite()
+    {
+        var started = new TaskCompletionSource();
+        var release = new TaskCompletionSource();
+        var outputs = new List<TranslatedSubtitle>();
+
+        var fake = new DelegateTranslator(async (text, ct) =>
+        {
+            if (text == "busy")
+            {
+                started.TrySetResult();
+                await release.Task.WaitAsync(ct);
+            }
+            return $"zh:{text}";
+        });
+
+        using var worker = new TranslationWorker(fake, () => 1);
+        worker.SubtitleTranslated += s => outputs.Add(s);
+        worker.Start();
+
+        worker.Enqueue("busy", 1, isPartial: false, utteranceSeq: 1);
+        await started.Task;
+
+        worker.Enqueue("final-2", 1, isPartial: false, utteranceSeq: 2);
+        worker.Enqueue("partial-old", 1, isPartial: true, utteranceSeq: 2); // must not overwrite finalized utterance
+
+        release.SetResult();
+        await Task.Delay(150);
+
+        Assert.Equal(new[] { "zh:busy", "zh:final-2" }, outputs.Select(o => o.ChineseText).ToArray());
+    }
+
+    [Fact]
+    public async Task OllamaLauncher_DetectsLocalhostAndProbesHealth()
+    {
+        Assert.True(IptvDesktop.Services.OllamaLauncher.IsLocalOllamaEndpoint("http://127.0.0.1:11434"));
+        Assert.True(IptvDesktop.Services.OllamaLauncher.IsLocalOllamaEndpoint("http://localhost:11434/v1/chat/completions"));
+        Assert.False(IptvDesktop.Services.OllamaLauncher.IsLocalOllamaEndpoint("https://api.openai.com/v1"));
+        Assert.Equal("http://127.0.0.1:11434/api/tags",
+            IptvDesktop.Services.OllamaLauncher.BuildApiTagsUrl("http://127.0.0.1:11434/v1/chat/completions"));
+
+        var okHandler = new StubHttpHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
+        Assert.True(await IptvDesktop.Services.OllamaLauncher.IsRunningAsync("http://127.0.0.1:11434", okHandler));
+
+        var failHandler = new StubHttpHandler((_, _) => throw new HttpRequestException("connection refused"));
+        Assert.False(await IptvDesktop.Services.OllamaLauncher.IsRunningAsync("http://127.0.0.1:11434", failHandler));
+
+        Assert.Contains("粤语", HttpTranslator.BuildSystemPrompt("yue"));
     }
 
     private sealed class DelegateTranslator : ITranslator

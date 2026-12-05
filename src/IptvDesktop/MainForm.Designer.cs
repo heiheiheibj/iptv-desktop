@@ -15,7 +15,9 @@ public partial class MainForm
     private ActionButton _btnTheme = null!;
     private ActionButton _btnFavorites = null!;
     private ActionButton _btnRecent = null!;
+    private ActionButton _btnImport = null!;
     private ActionButton _btnExport = null!;
+    private ActionButton _btnPerfCheck = null!;
     private Label _channelCountBadge = null!;
     private Label _statusLabel = null!;
     private PillProgressBar _progress = null!;
@@ -122,7 +124,9 @@ public partial class MainForm
         _btnTheme = new ActionButton("皮肤", VectorIconKind.Palette, Theme.PrimarySoft, Theme.Primary, Theme.SelectionBg, Theme.PrimarySoft);
         _btnFavorites = new ActionButton("收藏", VectorIconKind.Star, Theme.SurfaceMuted, Theme.WarningText, Theme.SurfaceHover, Theme.Border);
         _btnRecent = new ActionButton("最近", VectorIconKind.Tv, Theme.SurfaceMuted, Theme.TextSecondary, Theme.SurfaceHover, Theme.Border);
+        _btnImport = new ActionButton("片源管理", VectorIconKind.Refresh, Theme.SurfaceMuted, Theme.TextSecondary, Theme.SurfaceHover, Theme.Border);
         _btnExport = new ActionButton("导出", VectorIconKind.Export, Theme.SurfaceMuted, Theme.TextSecondary, Theme.SurfaceHover, Theme.Border);
+        _btnPerfCheck = new ActionButton("性能检查", VectorIconKind.Gauge, Theme.PrimarySoft, Theme.Primary, Theme.SelectionBg, Theme.PrimarySoft) { Visible = false };
 
         _numericConcurrency = new NumericUpDown
         {
@@ -150,7 +154,9 @@ public partial class MainForm
         actionsFlow.Controls.Add(_btnTheme);
         actionsFlow.Controls.Add(_btnFavorites);
         actionsFlow.Controls.Add(_btnRecent);
+        actionsFlow.Controls.Add(_btnImport);
         actionsFlow.Controls.Add(_btnExport);
+        actionsFlow.Controls.Add(_btnPerfCheck);
         // 并发/超时对普通用户过于技术化，固定用默认值（16 路 / 6 秒），控件保留供代码读取默认值。
 
         // Status & progress area (right-aligned)

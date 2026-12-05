@@ -50,6 +50,30 @@ public sealed class CatalogController
             _autoRetriedNoCatalog = false;
     }
 
+    public async Task<int> ImportCustomM3uAsync(string sourcePathOrUrl, Action<Catalog> onMerged)
+    {
+        var baseCatalog = CurrentCatalog ?? new Catalog();
+        var (channels, added, epgUrl) = await _catalogService.MergeCustomM3uAsync(baseCatalog, sourcePathOrUrl);
+        if (added <= 0)
+            return 0;
+
+        var updated = new Catalog
+        {
+            Channels = channels,
+            EpgUrl = string.IsNullOrWhiteSpace(baseCatalog.EpgUrl) ? epgUrl : baseCatalog.EpgUrl,
+            Summary = baseCatalog.Summary,
+            FromCache = false,
+            LoadedAt = DateTimeOffset.UtcNow,
+            AddedSincePrevious = added
+        };
+        CurrentCatalog = updated;
+        DegradedNoCatalog = updated.Channels.Count == 0;
+        _catalogService.RecordChange(added, 0, updated.Channels.Count);
+        CacheStore.WriteJson("catalog.json", updated);
+        onMerged(updated);
+        return added;
+    }
+
     public Task<Catalog?> LoadCachedAsync() => _catalogService.LoadCachedAsync();
 
     public string? ReadCachedSummary() => _catalogService.ReadCachedSummary();

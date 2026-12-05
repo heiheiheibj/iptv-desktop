@@ -271,6 +271,7 @@ public sealed class ChannelGrid : DataGridView
     }
 
     private int _paintErrorCount;
+    private int _paintingDepth;
     private int _paintRowIndex = -1;
     private Channel? _paintRowChannel;
     private CheckResult? _paintRowResult;
@@ -278,6 +279,7 @@ public sealed class ChannelGrid : DataGridView
 
     protected override void OnCellPainting(DataGridViewCellPaintingEventArgs e)
     {
+        _paintingDepth++;
         try
         {
             PaintCellCore(e);
@@ -300,6 +302,10 @@ public sealed class ChannelGrid : DataGridView
             {
                 // 兜底本身失败时只能忽略，避免异常风暴。
             }
+        }
+        finally
+        {
+            _paintingDepth--;
         }
     }
 
@@ -395,23 +401,7 @@ public sealed class ChannelGrid : DataGridView
                 e.CellBounds.Y + (e.CellBounds.Height - 32) / 2,
                 32, 32);
             var img = GetLogo(channel);
-            if (img is not null)
-            {
-                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                using var path = Theme.RoundedRect(box, 7);
-                using var frameBg = new SolidBrush(Theme.SurfaceMuted);
-                using var frameBorder = new Pen(Theme.Border, 1f);
-                e.Graphics.FillPath(frameBg, path);
-                e.Graphics.DrawPath(frameBorder, path);
-
-                var scale = Math.Min(26f / img.Width, 26f / img.Height);
-                var dw = Math.Max(1, (int)Math.Round(img.Width * scale));
-                var dh = Math.Max(1, (int)Math.Round(img.Height * scale));
-                var dest = new Rectangle(box.X + (box.Width - dw) / 2, box.Y + (box.Height - dh) / 2, dw, dh);
-                e.Graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                e.Graphics.DrawImage(img, dest);
-            }
-            else
+            if (img is null || !TryDrawLogoBitmap(e.Graphics, box, img, channel.Logo))
             {
                 AppAssets.DrawChannelMonogram(e.Graphics, box, channel.Name);
             }
@@ -605,9 +595,49 @@ public sealed class ChannelGrid : DataGridView
         _evictedDisposeTimer.Start();
     }
 
+    private bool TryDrawLogoBitmap(Graphics g, Rectangle box, Image img, string? logoUrl)
+    {
+        try
+        {
+            int width = img.Width;
+            int height = img.Height;
+            if (width <= 0 || height <= 0)
+                return false;
+
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using var path = Theme.RoundedRect(box, 7);
+            using var frameBg = new SolidBrush(Theme.SurfaceMuted);
+            using var frameBorder = new Pen(Theme.Border, 1f);
+            g.FillPath(frameBg, path);
+            g.DrawPath(frameBorder, path);
+
+            var scale = Math.Min(26f / width, 26f / height);
+            var dw = Math.Max(1, (int)Math.Round(width * scale));
+            var dh = Math.Max(1, (int)Math.Round(height * scale));
+            var dest = new Rectangle(box.X + (box.Width - dw) / 2, box.Y + (box.Height - dh) / 2, dw, dh);
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.DrawImage(img, dest);
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or ObjectDisposedException or InvalidOperationException)
+        {
+            if (!string.IsNullOrWhiteSpace(logoUrl))
+            {
+                lock (_logos)
+                    _logos.Remove(logoUrl);
+            }
+            return false;
+        }
+    }
+
     private void DisposeEvictedLogos()
     {
         _evictedDisposeTimer.Stop();
+        if (_paintingDepth > 0)
+        {
+            _evictedDisposeTimer.Start();
+            return;
+        }
         List<Image> toDispose;
         lock (_evictedLogos)
         {

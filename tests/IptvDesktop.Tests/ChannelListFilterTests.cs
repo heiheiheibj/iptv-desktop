@@ -213,4 +213,43 @@ public class ChannelListFilterTests
         Assert.Equal("cctv1", ch.Key);
         Assert.Equal(0, ch.CountryRank);
     }
+
+    [Fact]
+    public void FilterAndSort_QueryIgnoresSelectedCountries_ButEnforcesCategoryAndLanguage()
+    {
+        var cn = Channel("央视新闻", "cctv", "中国大陆", "CN", new[] { "News" }, "中文");
+        var ukNews = Channel("BBC World", "bbc", "英国", "GB", new[] { "News" }, "英文");
+        var ukSports = Channel("BBC Sport", "bbcs", "英国", "GB", new[] { "Sports" }, "英文");
+
+        var criteria = new FilterCriteria { Query = "BBC" };
+        criteria.Countries.Add("中国大陆"); // 搜索有内容时应跨地区全局匹配
+        criteria.Categories.Add("新闻");
+        criteria.Languages.Add("英文");
+
+        var result = ChannelListFilter.FilterAndSort(
+            new[] { cn, ukNews, ukSports },
+            new Dictionary<string, CheckResult>(),
+            criteria, null, true, CancellationToken.None);
+
+        Assert.Equal(new[] { "bbc" }, result.Select(c => c.Id));
+    }
+
+    [Fact]
+    public void FilterAndSort_IgnoreCountries_FiltersAcrossRegionsForFavoritesWithCategoryAndLanguage()
+    {
+        var cnFav = Channel("央视新闻", "cctv", "中国大陆", "CN", new[] { "News" }, "中文");
+        var jpFav = Channel("NHK World", "nhk", "日本", "JP", new[] { "News" }, "英文");
+        var jpAnime = Channel("Tokyo MX", "mx", "日本", "JP", new[] { "Animation" }, "日文");
+
+        var criteria = new FilterCriteria { IgnoreCountries = true };
+        criteria.Countries.Add("中国大陆"); // 收藏模式下即使勾选了中国大陆，也应跨地区保留其它收藏
+        criteria.Categories.Add("新闻");
+
+        var result = ChannelListFilter.FilterAndSort(
+            new[] { cnFav, jpFav, jpAnime },
+            new Dictionary<string, CheckResult>(),
+            criteria, null, true, CancellationToken.None);
+
+        Assert.Equal(new[] { "cctv", "nhk" }, result.Select(c => c.Id));
+    }
 }

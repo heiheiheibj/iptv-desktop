@@ -2,12 +2,16 @@ using IptvDesktop.Config;
 
 namespace IptvDesktop.Audio;
 
-public sealed record SpeechChunk(float[] Samples, long GenerationId, int DurationMs);
+public sealed record SpeechChunk(
+    float[] Samples,
+    long GenerationId,
+    int DurationMs,
+    bool IsPartial = false,
+    long UtteranceSeq = 0);
 
 /// <summary>
 /// Segments 16kHz mono Float32 PCM into speech chunks using 20ms frame RMS energy detection.
-/// Enforces >=1.8s speech before 500ms silence splitting, 8s hard ceiling with 300ms overlap,
-/// and drops pure silence/noise frames.
+/// Supports both classic sentence-boundary splitting and low-latency streaming partial chunks.
 /// </summary>
 public sealed class SpeechChunker
 {
@@ -16,6 +20,7 @@ public sealed class SpeechChunker
     private const int PreRollFrames = 5; // 100ms pre-roll before speech onset
     private const int StandaloneShortUtteranceMinMs = 350;
     private const int StandaloneLongSilenceMs = 2000;
+    private const int MinSpeechBeforePartialMs = 700;
 
     private readonly SubtitleOptions.SpeechOptions _options;
     private readonly List<float> _frameRemainder = new(FrameSamples);
@@ -25,6 +30,8 @@ public sealed class SpeechChunker
     private bool _inSpeech;
     private int _speechSamples;
     private int _trailingSilenceSamples;
+    private int _samplesSincePartial;
+    private long _utteranceSeq = 1;
     private float _noiseFloorRms;
 
     public SpeechChunker(SubtitleOptions.SpeechOptions options)
@@ -41,6 +48,8 @@ public sealed class SpeechChunker
         _inSpeech = false;
         _speechSamples = 0;
         _trailingSilenceSamples = 0;
+        _samplesSincePartial = 0;
+        _utteranceSeq++;
         _noiseFloorRms = _options.RmsSpeechThreshold * 0.5f;
     }
 
@@ -111,6 +120,7 @@ public sealed class SpeechChunker
             _inSpeech = true;
             _speechSamples = 0;
             _trailingSilenceSamples = 0;
+            _samplesSincePartial = 0;
             while (_preRoll.Count > 0)
             {
                 var pre = _preRoll.Dequeue();
@@ -120,6 +130,7 @@ public sealed class SpeechChunker
 
         for (int i = 0; i < frame.Length; i++)
             _chunkSamples.Add(frame[i]);
+        _samplesSincePartial += frame.Length;
 
         if (isVoice)
         {
@@ -141,9 +152,11 @@ public sealed class SpeechChunker
         if (_chunkSamples.Count >= maxChunkSamples)
         {
             var chunkData = _chunkSamples.ToArray();
-            emitted.Add(new SpeechChunk(chunkData, generationId, chunkData.Length * 1000 / SampleRate));
+            emitted.Add(new SpeechChunk(chunkData, generationId, chunkData.Length * 1000 / SampleRate, IsPartial: false, UtteranceSeq: _utteranceSeq));
+            _utteranceSeq++;
 
             _chunkSamples.Clear();
+            _samplesSincePartial = 0;
             int keepOverlap = Math.Min(overlapSamples, chunkData.Length);
             if (keepOverlap > 0)
             {
@@ -164,7 +177,8 @@ public sealed class SpeechChunker
         if (_speechSamples >= minSpeechSamples && _trailingSilenceSamples >= silenceSplitSamples)
         {
             var chunkData = _chunkSamples.ToArray();
-            emitted.Add(new SpeechChunk(chunkData, generationId, chunkData.Length * 1000 / SampleRate));
+            emitted.Add(new SpeechChunk(chunkData, generationId, chunkData.Length * 1000 / SampleRate, IsPartial: false, UtteranceSeq: _utteranceSeq));
+            _utteranceSeq++;
             ResetKeepingRemainder();
             return;
         }
@@ -174,9 +188,23 @@ public sealed class SpeechChunker
             if (_speechSamples >= shortMinSamples)
             {
                 var chunkData = _chunkSamples.ToArray();
-                emitted.Add(new SpeechChunk(chunkData, generationId, chunkData.Length * 1000 / SampleRate));
+                emitted.Add(new SpeechChunk(chunkData, generationId, chunkData.Length * 1000 / SampleRate, IsPartial: false, UtteranceSeq: _utteranceSeq));
+                _utteranceSeq++;
             }
             ResetKeepingRemainder();
+            return;
+        }
+
+        if (_options.StreamingPreview)
+        {
+            int minPartialSpeech = MinSpeechBeforePartialMs * SampleRate / 1000;
+            int partialInterval = Math.Clamp(_options.StreamingIntervalMs, 600, 3000) * SampleRate / 1000;
+            if (_speechSamples >= minPartialSpeech && _samplesSincePartial >= partialInterval)
+            {
+                _samplesSincePartial = 0;
+                var partialData = _chunkSamples.ToArray();
+                emitted.Add(new SpeechChunk(partialData, generationId, partialData.Length * 1000 / SampleRate, IsPartial: true, UtteranceSeq: _utteranceSeq));
+            }
         }
     }
 
@@ -187,6 +215,7 @@ public sealed class SpeechChunker
         _inSpeech = false;
         _speechSamples = 0;
         _trailingSilenceSamples = 0;
+        _samplesSincePartial = 0;
     }
 
     public static float ComputeRms(ReadOnlySpan<float> samples)

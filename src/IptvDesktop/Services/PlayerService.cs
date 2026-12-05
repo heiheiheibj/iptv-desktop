@@ -9,8 +9,12 @@ namespace IptvDesktop.Services;
 
 public sealed class PlayerService : IDisposable
 {
-    /// <summary>网络缓存（毫秒）：直播流低延迟与抗抖动的折中。</summary>
-    private const int NetworkCachingMs = 1000;
+    /// <summary>默认网络缓存（毫秒）：3 秒缓冲可更好吸收跨国流抖动。</summary>
+    public const int DefaultNetworkCachingMs = 3000;
+    public const int MinNetworkCachingMs = 500;
+    public const int MaxNetworkCachingMs = 15000;
+    private const int MaxAutoReconnectAttempts = 3;
+    private static readonly TimeSpan StalledReconnectDelay = TimeSpan.FromSeconds(10);
     /// <summary>音量上限：VLC 允许超 100 的软件增益，125 是不失真的实用上限。</summary>
     public const int MaxVolume = 125;
 
@@ -26,8 +30,13 @@ public sealed class PlayerService : IDisposable
     private Channel? _currentChannel;
     private VlcAudioOutput? _audioOutput;
     private SubtitleOptions _subtitleOptions = new();
+    private int _networkCachingMs = DefaultNetworkCachingMs;
     private System.Threading.Timer? _healthTimer;
     private long _playGeneration;
+    private int _reconnectAttempts;
+    private int _reconnectInProgress;
+    private DateTime _stalledSinceUtc = DateTime.MinValue;
+    private DateTime _playingSinceUtc = DateTime.MinValue;
     private volatile bool _isSwitching;
     private volatile bool _isPaused;
     private bool _networkSubscribed;
@@ -73,9 +82,16 @@ public sealed class PlayerService : IDisposable
         }
     }
 
-    public PlayerService(VideoView view, SubtitleOptions? subtitleOptions = null)
+    public int NetworkCachingMs
+    {
+        get => Volatile.Read(ref _networkCachingMs);
+        set => Volatile.Write(ref _networkCachingMs, Math.Clamp(value, MinNetworkCachingMs, MaxNetworkCachingMs));
+    }
+
+    public PlayerService(VideoView view, SubtitleOptions? subtitleOptions = null, int networkCachingMs = DefaultNetworkCachingMs)
     {
         _view = view;
+        NetworkCachingMs = networkCachingMs;
         if (subtitleOptions is not null)
         {
             subtitleOptions.Normalize();
@@ -118,7 +134,10 @@ public sealed class PlayerService : IDisposable
             var options = new List<string>
             {
                 "--no-video-title-show",
-                $"--network-caching={NetworkCachingMs}"
+                $"--network-caching={NetworkCachingMs}",
+                $"--live-caching={NetworkCachingMs}",
+                "--http-reconnect",
+                "--clock-jitter=0"
             };
             if (Directory.Exists(pluginDir))
                 options.Add($"--plugin-path={pluginDir}");
@@ -128,7 +147,7 @@ public sealed class PlayerService : IDisposable
 
             _player = CreateMediaPlayer(_libVlc);
 
-            if (SubtitleOptions.IsSubtitleFeatureAvailable(_subtitleOptions))
+            if (SubtitleOptions.HasSubtitleAssets(_subtitleOptions))
             {
                 var audioOutput = new VlcAudioOutput(_subtitleOptions.Audio);
                 if (audioOutput.TryAttach(_player))
@@ -245,7 +264,7 @@ public sealed class PlayerService : IDisposable
             var channel = _currentChannel;
             if (channel is not null)
             {
-                var media = BuildMedia(_libVlc, channel);
+                var media = BuildMedia(_libVlc, channel, NetworkCachingMs);
                 lock (_mediaLock)
                 {
                     var prevMedia = _currentMedia;
@@ -271,14 +290,17 @@ public sealed class PlayerService : IDisposable
         }
     }
 
-    private static Media BuildMedia(LibVLC libVlc, Channel channel)
+    private static Media BuildMedia(LibVLC libVlc, Channel channel, int networkCachingMs)
     {
         var media = new Media(libVlc, channel.Url, FromType.FromLocation);
         if (channel.Headers.TryGetValue("User-Agent", out var userAgent) && !string.IsNullOrWhiteSpace(userAgent))
             media.AddOption($":http-user-agent={userAgent}");
         if (channel.Headers.TryGetValue("Referer", out var referer) && !string.IsNullOrWhiteSpace(referer))
             media.AddOption($":http-referer={referer}");
-        media.AddOption($":network-caching={NetworkCachingMs}");
+        var clamped = Math.Clamp(networkCachingMs, MinNetworkCachingMs, MaxNetworkCachingMs);
+        media.AddOption($":network-caching={clamped}");
+        media.AddOption($":live-caching={clamped}");
+        media.AddOption(":http-reconnect");
         return media;
     }
 
@@ -322,6 +344,9 @@ public sealed class PlayerService : IDisposable
             throw new InvalidOperationException("播放器尚未初始化，请检查 VLC 运行库。");
 
         var generation = Interlocked.Increment(ref _playGeneration);
+        Interlocked.Exchange(ref _reconnectAttempts, 0);
+        _stalledSinceUtc = DateTime.MinValue;
+        _playingSinceUtc = DateTime.MinValue;
         // 必须 Task.Run：信号量空闲时 await WaitAsync() 会在调用线程（UI 线程）上同步继续，
         // 里面的 libvlc Stop() 遇到僵死流（断流、UDP 黑洞）会阻塞数秒以上 → UI 白屏无响应。
         // 校验与代次登记留在调用线程，其余全部强制到线程池。
@@ -364,7 +389,7 @@ public sealed class PlayerService : IDisposable
             if (_disposed || generation != Volatile.Read(ref _playGeneration))
                 return;
 
-            var media = BuildMedia(libVlc, channel);
+            var media = BuildMedia(libVlc, channel, NetworkCachingMs);
 
             lock (_mediaLock)
             {
@@ -421,11 +446,46 @@ public sealed class PlayerService : IDisposable
             _view.MediaPlayer = null;
     }
 
+    public string? TakeSnapshot(string? directory = null, string? channelName = null)
+    {
+        if (_player is null || _disposed || _currentChannel is null)
+            return null;
+
+        var dir = string.IsNullOrWhiteSpace(directory)
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "IPTV截图")
+            : directory.Trim();
+        if (string.IsNullOrWhiteSpace(dir))
+            dir = Path.Combine(AppContext.BaseDirectory, "Snapshots");
+
+        try
+        {
+            Directory.CreateDirectory(dir);
+            var rawName = string.IsNullOrWhiteSpace(channelName) ? _currentChannel.Name : channelName;
+            var invalid = Path.GetInvalidFileNameChars();
+            var safe = new string(rawName.Trim().Select(ch => Array.IndexOf(invalid, ch) >= 0 ? '_' : ch).ToArray());
+            if (string.IsNullOrWhiteSpace(safe))
+                safe = "channel";
+            if (safe.Length > 48)
+                safe = safe[..48].TrimEnd();
+
+            var path = Path.Combine(dir, $"{safe}_{DateTime.Now:yyyyMMdd-HHmmss}.png");
+            return _player.TakeSnapshot(0, path, 0, 0) && File.Exists(path) ? path : null;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"[Player] 画面截图失败：{ex.Message}");
+            return null;
+        }
+    }
+
     public void Stop()
     {
         if (_player is null || _disposed)
             return;
         var generation = Interlocked.Increment(ref _playGeneration);
+        Interlocked.Exchange(ref _reconnectAttempts, 0);
+        _stalledSinceUtc = DateTime.MinValue;
+        _playingSinceUtc = DateTime.MinValue;
         _currentChannel = null;
         if (_isPaused)
         {
@@ -582,21 +642,104 @@ public sealed class PlayerService : IDisposable
         }
 
         UpdateTracker(t => t.EvaluateHealth(snapshot, DateTime.UtcNow, isNetworkAvailable));
+        EvaluateAutoReconnect(isNetworkAvailable);
     }
 
     private PlaybackStatusInfo? UpdateTracker(Func<PlaybackHealthTracker, PlaybackStatusInfo?> action)
     {
         PlaybackStatusInfo? info;
+        PlaybackHealthState? state;
         lock (_stateLock)
         {
             if (_disposed)
                 return null;
             info = action(_tracker);
+            state = _tracker.CurrentStatus?.State;
+        }
+
+        var now = DateTime.UtcNow;
+        if (state == PlaybackHealthState.Playing)
+        {
+            _stalledSinceUtc = DateTime.MinValue;
+            if (_playingSinceUtc == DateTime.MinValue)
+                _playingSinceUtc = now;
+            else if ((now - _playingSinceUtc).TotalSeconds >= 4)
+                Interlocked.Exchange(ref _reconnectAttempts, 0);
+        }
+        else
+        {
+            _playingSinceUtc = DateTime.MinValue;
+            if (state == PlaybackHealthState.Stalled && _stalledSinceUtc == DateTime.MinValue)
+                _stalledSinceUtc = now;
+            else if (state is not PlaybackHealthState.Stalled)
+                _stalledSinceUtc = DateTime.MinValue;
         }
 
         if (info is not null && !_disposed)
             StatusChanged?.Invoke(this, info);
         return info;
+    }
+
+    private void EvaluateAutoReconnect(bool isNetworkAvailable)
+    {
+        if (_disposed || _isPaused || _isSwitching || !isNetworkAvailable)
+            return;
+
+        var channel = _currentChannel;
+        if (channel is null)
+            return;
+
+        PlaybackHealthState? state;
+        lock (_stateLock)
+            state = _tracker.CurrentStatus?.State;
+
+        bool shouldReconnect = state == PlaybackHealthState.Ended ||
+                               (state == PlaybackHealthState.Stalled &&
+                                _stalledSinceUtc != DateTime.MinValue &&
+                                DateTime.UtcNow - _stalledSinceUtc >= StalledReconnectDelay);
+        if (!shouldReconnect)
+            return;
+
+        if (Volatile.Read(ref _reconnectInProgress) != 0)
+            return;
+        if (Volatile.Read(ref _reconnectAttempts) >= MaxAutoReconnectAttempts)
+            return;
+        if (Interlocked.CompareExchange(ref _reconnectInProgress, 1, 0) != 0)
+            return;
+
+        var attempt = Interlocked.Increment(ref _reconnectAttempts);
+        if (attempt > MaxAutoReconnectAttempts)
+        {
+            Volatile.Write(ref _reconnectInProgress, 0);
+            return;
+        }
+
+        var generation = Volatile.Read(ref _playGeneration);
+        _stalledSinceUtc = DateTime.MinValue;
+        StatusChanged?.Invoke(this, new PlaybackStatusInfo(
+            PlaybackHealthState.Connecting,
+            $"直播流波动，正在自动重连（第 {attempt}/{MaxAutoReconnectAttempts} 次）：{channel.Name}",
+            IsFault: true,
+            IsFatal: false));
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(attempt == 1 ? 1000 : 2500).ConfigureAwait(false);
+                if (_disposed || _isPaused || generation != Volatile.Read(ref _playGeneration))
+                    return;
+                await PlayCoreAsync(channel, generation).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn($"[Player] 自动重连失败：{ex.Message}");
+            }
+            finally
+            {
+                Volatile.Write(ref _reconnectInProgress, 0);
+            }
+        });
     }
 
     private static bool IsNetworkAvailable()

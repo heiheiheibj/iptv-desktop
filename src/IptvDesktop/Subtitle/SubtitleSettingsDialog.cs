@@ -1,13 +1,17 @@
 using IptvDesktop.Config;
+using IptvDesktop.Services;
 
 namespace IptvDesktop.Subtitle;
 
 /// <summary>
-/// Lightweight modal dialog for configuring HTTP translation API and Simplified Chinese subtitle display options.
+/// Modal dialog for configuring HTTP translation API, acceleration backend, streaming mode, and subtitle appearance.
 /// </summary>
 public sealed class SubtitleSettingsDialog : Form
 {
     private readonly ComboBox _language = new() { DropDownStyle = ComboBoxStyle.DropDownList };
+    private readonly ComboBox _accelMode = new() { DropDownStyle = ComboBoxStyle.DropDownList };
+    private readonly CheckBox _streamingPreview = new() { Text = "流式边说边译（方案2，推荐独显开启）" };
+    private readonly Label _perfSummary = new() { AutoEllipsis = true, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
     private readonly TextBox _endpoint = new();
     private readonly TextBox _apiKey = new() { UseSystemPasswordChar = true };
     private readonly TextBox _model = new();
@@ -19,6 +23,8 @@ public sealed class SubtitleSettingsDialog : Form
     private readonly CheckBox _showSubtitle = new() { Text = "显示字幕窗口" };
     private readonly NumericUpDown _audioOffsetMs = new() { Minimum = -5000, Maximum = 5000, Increment = 50, Value = 0 };
 
+    private SubtitleOptions _workingOptions;
+
     public bool ShowSubtitleWindow => _showSubtitle.Checked;
     public bool ResetPositionRequested { get; private set; }
 
@@ -26,10 +32,11 @@ public sealed class SubtitleSettingsDialog : Form
     {
         ArgumentNullException.ThrowIfNull(options);
         options.Normalize();
+        _workingOptions = CloneOptions(options);
 
         Text = "实时中文字幕与翻译设置";
-        Width = 510;
-        Height = 465;
+        Width = 540;
+        Height = 570;
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
@@ -39,7 +46,7 @@ public sealed class SubtitleSettingsDialog : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 2,
-            RowCount = 12,
+            RowCount = 15,
             Padding = new Padding(14)
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 130));
@@ -50,14 +57,45 @@ public sealed class SubtitleSettingsDialog : Form
         {
             "英文 (en · base.en)",
             "日语 (ja · small)",
-            "韩语 (ko · small)"
+            "韩语 (ko · small)",
+            "粤语 (yue · 社区微调)"
         });
         _language.SelectedIndex = SubtitleOptions.NormalizeLanguage(options.Speech.Language) switch
         {
             "ja" => 1,
             "ko" => 2,
+            "yue" => 3,
             _ => 0
         };
+
+        _accelMode.Dock = DockStyle.Fill;
+        _accelMode.Items.AddRange(new object[]
+        {
+            "自动（优先 GPU / 无独显降级 CPU）",
+            "GPU 加速 (Vulkan)",
+            "仅 CPU 降级模式"
+        });
+        SetAccelModeSelection(options.Speech.AccelerationMode);
+
+        _streamingPreview.Dock = DockStyle.Fill;
+        _streamingPreview.Checked = options.Speech.StreamingPreview;
+
+        var perfRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 1,
+            Margin = new Padding(0)
+        };
+        perfRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        perfRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 96));
+        _perfSummary.Text = string.IsNullOrWhiteSpace(options.Speech.LastBenchmarkSummary)
+            ? "尚未运行性能检查"
+            : options.Speech.LastBenchmarkSummary;
+        var perfBtn = new Button { Text = "性能检查", Dock = DockStyle.Fill, Height = 26 };
+        perfBtn.Click += async (_, _) => await RunInlineBenchmarkAsync(perfBtn);
+        perfRow.Controls.Add(_perfSummary, 0, 0);
+        perfRow.Controls.Add(perfBtn, 1, 0);
 
         _endpoint.Dock = DockStyle.Fill;
         _apiKey.Dock = DockStyle.Fill;
@@ -76,23 +114,26 @@ public sealed class SubtitleSettingsDialog : Form
         _audioOffsetMs.Value = Math.Clamp(options.Audio.AudioSyncOffsetMs, -5000, 5000);
 
         AddRow(layout, 0, "识别语言", _language);
-        AddRow(layout, 1, "翻译 Endpoint", _endpoint);
-        AddRow(layout, 2, "API Key", _apiKey);
-        AddRow(layout, 3, "模型名称 (Model)", _model);
-        AddRow(layout, 4, "超时时间 (秒)", _timeoutSec);
-        AddRow(layout, 5, "Whisper 线程数", _threads);
-        AddRow(layout, 6, "音画微调 (ms)", _audioOffsetMs);
-        AddRow(layout, 7, "字幕字号 (px)", _fontSize);
-        AddRow(layout, 8, "字幕颜色", _textColor);
+        AddRow(layout, 1, "识别加速模式", _accelMode);
+        layout.Controls.Add(_streamingPreview, 1, 2);
+        AddRow(layout, 3, "性能方案状态", perfRow);
+        AddRow(layout, 4, "翻译 Endpoint", _endpoint);
+        AddRow(layout, 5, "API Key", _apiKey);
+        AddRow(layout, 6, "模型名称 (Model)", _model);
+        AddRow(layout, 7, "超时时间 (秒)", _timeoutSec);
+        AddRow(layout, 8, "Whisper 线程数", _threads);
+        AddRow(layout, 9, "音画微调 (ms)", _audioOffsetMs);
+        AddRow(layout, 10, "字幕字号 (px)", _fontSize);
+        AddRow(layout, 11, "字幕颜色", _textColor);
 
         _clickThrough.Dock = DockStyle.Fill;
         _showSubtitle.Dock = DockStyle.Fill;
-        layout.Controls.Add(_clickThrough, 1, 9);
-        layout.Controls.Add(_showSubtitle, 1, 10);
+        layout.Controls.Add(_clickThrough, 1, 12);
+        layout.Controls.Add(_showSubtitle, 1, 13);
 
         var resetPosBtn = new Button { Text = "重置位置到底部居中", AutoSize = true };
         resetPosBtn.Click += (_, _) => ResetPositionRequested = true;
-        layout.Controls.Add(resetPosBtn, 1, 11);
+        layout.Controls.Add(resetPosBtn, 1, 14);
 
         var buttonBar = new FlowLayoutPanel
         {
@@ -118,8 +159,25 @@ public sealed class SubtitleSettingsDialog : Form
         {
             1 => "ja",
             2 => "ko",
+            3 => "yue",
             _ => "en"
         };
+        options.Speech.AccelerationMode = _accelMode.SelectedIndex switch
+        {
+            1 => "vulkan",
+            2 => "cpu",
+            _ => "auto"
+        };
+        options.Speech.StreamingPreview = _streamingPreview.Checked;
+        options.Speech.MinSpeechMs = _workingOptions.Speech.MinSpeechMs;
+        options.Speech.SilenceSplitMs = _workingOptions.Speech.SilenceSplitMs;
+        options.Speech.MaxChunkMs = _workingOptions.Speech.MaxChunkMs;
+        options.Speech.OverlapMs = _workingOptions.Speech.OverlapMs;
+        options.Speech.StreamingIntervalMs = _workingOptions.Speech.StreamingIntervalMs;
+        options.Speech.PerformanceProfile = _workingOptions.Speech.PerformanceProfile;
+        options.Speech.LastBenchmarkSummary = _workingOptions.Speech.LastBenchmarkSummary;
+        options.Translation.StreamOutput = _workingOptions.Translation.StreamOutput;
+
         options.Translation.Endpoint = _endpoint.Text.Trim();
         options.Translation.ApiKey = _apiKey.Text.Trim();
         options.Translation.Model = _model.Text.Trim();
@@ -130,6 +188,64 @@ public sealed class SubtitleSettingsDialog : Form
         options.Subtitle.TextColor = _textColor.SelectedIndex == 1 ? "Yellow" : "White";
         options.Subtitle.ClickThrough = _clickThrough.Checked;
         options.Normalize();
+    }
+
+    private void SetAccelModeSelection(string? mode)
+    {
+        _accelMode.SelectedIndex = SubtitleOptions.NormalizeAccelerationMode(mode) switch
+        {
+            "vulkan" => 1,
+            "cpu" => 2,
+            _ => 0
+        };
+    }
+
+    private async Task RunInlineBenchmarkAsync(Button trigger)
+    {
+        trigger.Enabled = false;
+        _perfSummary.Text = "正在探测 GPU / CPU…";
+        ApplyTo(_workingOptions);
+        try
+        {
+            var progress = new Progress<string>(msg =>
+            {
+                if (!IsDisposed)
+                    _perfSummary.Text = msg;
+            });
+            var report = await PerformanceCheckService.RunAsync(_workingOptions, progress);
+            if (IsDisposed)
+                return;
+
+            var detail = PerformanceCheckService.BuildReadableReport(report)
+                + Environment.NewLine + "是否采纳该推荐方案？（点击确定保存弹窗时生效）";
+            if (MessageBox.Show(this, detail, "字幕性能检查结果", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
+            {
+                PerformanceCheckService.ApplyRecommendation(_workingOptions, report);
+                SetAccelModeSelection(_workingOptions.Speech.AccelerationMode);
+                _streamingPreview.Checked = _workingOptions.Speech.StreamingPreview;
+                _perfSummary.Text = _workingOptions.Speech.LastBenchmarkSummary;
+            }
+            else
+            {
+                _perfSummary.Text = PerformanceCheckService.BuildCompactSummary(report);
+            }
+        }
+        catch (Exception ex)
+        {
+            _perfSummary.Text = $"检查失败：{ex.Message}";
+            MessageBox.Show(this, $"性能检查失败：\n{ex.Message}", "性能检查", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            if (!IsDisposed)
+                trigger.Enabled = true;
+        }
+    }
+
+    private static SubtitleOptions CloneOptions(SubtitleOptions src)
+    {
+        var json = System.Text.Json.JsonSerializer.Serialize(src);
+        return System.Text.Json.JsonSerializer.Deserialize<SubtitleOptions>(json) ?? new SubtitleOptions();
     }
 
     private static void AddRow(TableLayoutPanel panel, int row, string label, Control control)

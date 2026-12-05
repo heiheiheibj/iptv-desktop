@@ -6,12 +6,18 @@ using NAudio.Wave;
 
 namespace IptvDesktop.Speech;
 
-public sealed record RecognizedUtterance(string EnglishText, long GenerationId, int ChunkMs, long RecognitionMs);
+public sealed record RecognizedUtterance(
+    string EnglishText,
+    long GenerationId,
+    int ChunkMs,
+    long RecognitionMs,
+    bool IsPartial = false,
+    long UtteranceSeq = 0);
 
 /// <summary>
 /// Background recognition pipeline: pulls 48kHz stereo PCM from <see cref="AudioBuffer"/>,
 /// resamples to 16kHz mono via <see cref="AudioResampler"/>, segments speech via <see cref="SpeechChunker"/>,
-/// maintains a bounded queue (max 2 chunks, drop-oldest), and runs <see cref="WhisperService"/>.
+/// maintains a bounded queue prioritizing finalized utterances over streaming drafts, and runs <see cref="WhisperService"/>.
 /// </summary>
 public sealed class SpeechRecognitionWorker : IDisposable
 {
@@ -24,12 +30,14 @@ public sealed class SpeechRecognitionWorker : IDisposable
     private readonly Func<long> _getGenerationId;
 
     private readonly object _queueGate = new();
-    private readonly Queue<SpeechChunk> _chunkQueue = new();
+    private readonly List<SpeechChunk> _chunkQueue = new();
     private readonly SemaphoreSlim _chunkAvailable = new(0);
 
     private CancellationTokenSource? _cts;
     private Task? _chunkTask;
     private Task? _inferTask;
+    private long _lastPartialSeq = -1;
+    private string? _lastPartialText;
     private volatile bool _paused;
     private volatile bool _running;
     private volatile bool _disposed;
@@ -76,6 +84,8 @@ public sealed class SpeechRecognitionWorker : IDisposable
         _resampler.Reset();
         _chunker.Reset();
         _whisper.ResetHistory();
+        _lastPartialSeq = -1;
+        _lastPartialText = null;
 
         lock (_queueGate)
         {
@@ -167,12 +177,25 @@ public sealed class SpeechRecognitionWorker : IDisposable
         bool droppedOldest = false;
         lock (_queueGate)
         {
-            while (_chunkQueue.Count >= maxQueued)
+            if (chunk.IsPartial)
             {
-                _chunkQueue.Dequeue();
-                droppedOldest = true;
+                // 移除队列中所有旧草稿；如果已经有整句待识别，直接让位不抢占资源。
+                _chunkQueue.RemoveAll(c => c.IsPartial);
+                if (_chunkQueue.Count >= maxQueued)
+                    return;
             }
-            _chunkQueue.Enqueue(chunk);
+            else
+            {
+                // 整句落地时移除同句/更早的未开始草稿，并控制队列上限。
+                _chunkQueue.RemoveAll(c => c.IsPartial && c.UtteranceSeq <= chunk.UtteranceSeq);
+                while (_chunkQueue.Count >= maxQueued)
+                {
+                    _chunkQueue.RemoveAt(0);
+                    droppedOldest = true;
+                }
+            }
+
+            _chunkQueue.Add(chunk);
             if (_chunkAvailable.CurrentCount < _chunkQueue.Count)
                 _chunkAvailable.Release();
         }
@@ -193,7 +216,10 @@ public sealed class SpeechRecognitionWorker : IDisposable
                 lock (_queueGate)
                 {
                     if (_chunkQueue.Count > 0)
-                        chunk = _chunkQueue.Dequeue();
+                    {
+                        chunk = _chunkQueue[0];
+                        _chunkQueue.RemoveAt(0);
+                    }
                 }
 
                 if (chunk is null || _paused)
@@ -206,10 +232,10 @@ public sealed class SpeechRecognitionWorker : IDisposable
                 }
 
                 var sw = Stopwatch.StartNew();
-                string english;
+                string text;
                 try
                 {
-                    english = await _whisper.RecognizeAsync(chunk.Samples, token).ConfigureAwait(false);
+                    text = await _whisper.RecognizeAsync(chunk.Samples, chunk.IsPartial, token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -228,11 +254,26 @@ public sealed class SpeechRecognitionWorker : IDisposable
                     continue;
                 }
 
-                if (string.IsNullOrEmpty(english))
+                if (string.IsNullOrEmpty(text))
                     continue;
 
-                AppLog.Info($"[Speech] ChunkMs={chunk.DurationMs} RecognitionMs={sw.ElapsedMilliseconds} English={english}");
-                UtteranceRecognized?.Invoke(new RecognizedUtterance(english, chunk.GenerationId, chunk.DurationMs, sw.ElapsedMilliseconds));
+                if (chunk.IsPartial)
+                {
+                    if (_lastPartialSeq == chunk.UtteranceSeq &&
+                        string.Equals(_lastPartialText, text, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    _lastPartialSeq = chunk.UtteranceSeq;
+                    _lastPartialText = text;
+                }
+                else if (_lastPartialSeq == chunk.UtteranceSeq)
+                {
+                    _lastPartialText = null;
+                }
+
+                AppLog.Info($"[Speech] {(chunk.IsPartial ? "Partial" : "Final")} Seq={chunk.UtteranceSeq} ChunkMs={chunk.DurationMs} RecognitionMs={sw.ElapsedMilliseconds} Text={text}");
+                UtteranceRecognized?.Invoke(new RecognizedUtterance(
+                    text, chunk.GenerationId, chunk.DurationMs, sw.ElapsedMilliseconds,
+                    chunk.IsPartial, chunk.UtteranceSeq));
             }
         }
         catch (OperationCanceledException)

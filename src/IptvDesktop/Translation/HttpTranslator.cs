@@ -51,6 +51,17 @@ public sealed class HttpTranslator : ITranslator, IDisposable
                 "5. 使用适合视频字幕的简洁表达。\n" +
                 "6. 不要擅自补充原文没有的信息。\n" +
                 "7. 如果输入不是有效韩文语句，返回空字符串。",
+            "yue" =>
+                "你是一个实时字幕翻译器。\n\n" +
+                "请将输入的粤语（包含香港/广东口语及夹杂英文词汇）翻译为自然、流畅的简体中文普通话字幕。\n\n" +
+                "要求：\n" +
+                "1. 只输出简体中文普通话译文。\n" +
+                "2. 将粤语方言助词与口语词（如「咗」「嘅」「哋」「唔」「喺」等）改写为自然的标准普通话表达。\n" +
+                "3. 不添加解释、注释和翻译说明。\n" +
+                "4. 保留原文中的人名、地名、数字和专有名词。\n" +
+                "5. 使用适合视频字幕的简洁表达。\n" +
+                "6. 不要擅自补充原文没有的信息。\n" +
+                "7. 如果输入不是有效粤语或中文语句，返回空字符串。",
             _ => SystemPrompt
         };
 
@@ -139,7 +150,14 @@ public sealed class HttpTranslator : ITranslator, IDisposable
         }
     }
 
-    public async Task<string> TranslateAsync(string englishText, CancellationToken cancellationToken)
+    public Task<string> TranslateAsync(string englishText, CancellationToken cancellationToken) =>
+        TranslateAsync(englishText, isPartial: false, onStreamDelta: null, cancellationToken);
+
+    public async Task<string> TranslateAsync(
+        string englishText,
+        bool isPartial,
+        Action<string>? onStreamDelta,
+        CancellationToken cancellationToken)
     {
         if (_disposed || string.IsNullOrWhiteSpace(englishText))
             return string.Empty;
@@ -158,11 +176,13 @@ public sealed class HttpTranslator : ITranslator, IDisposable
         string sourceLang = _getSourceLanguage();
         string systemPrompt = BuildSystemPrompt(sourceLang);
         string userPrompt = BuildUserPrompt(englishText.Trim(), sourceLang);
+        bool useStream = _options.StreamOutput && onStreamDelta is not null;
         var payload = new ChatCompletionRequest
         {
             Model = _options.Model.Trim(),
             Temperature = 0.2,
             MaxTokens = 160,
+            Stream = useStream ? true : null,
             KeepAlive = IsLocalhostUrl(endpoint) ? "15m" : null,
             Messages = new[]
             {
@@ -185,24 +205,39 @@ public sealed class HttpTranslator : ITranslator, IDisposable
             if (!string.IsNullOrWhiteSpace(_options.ApiKey))
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _options.ApiKey.Trim());
 
-            using var response = await _httpClient.SendAsync(request, timeoutCts.Token).ConfigureAwait(false);
-            var body = await response.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
+            var completionOption = useStream ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead;
+            using var response = await _httpClient.SendAsync(request, completionOption, timeoutCts.Token).ConfigureAwait(false);
 
             if (!response.IsSuccessStatusCode)
             {
-                AppLog.Warn($"[Translate] HTTP {(int)response.StatusCode}: {Truncate(body, 200)}");
+                var errBody = await response.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
+                AppLog.Warn($"[Translate] HTTP {(int)response.StatusCode}: {Truncate(errBody, 200)}");
                 return string.Empty;
             }
 
-            var translated = ExtractContent(body);
+            string translated;
+            var mediaType = response.Content.Headers.ContentType?.MediaType;
+            if (useStream && string.Equals(mediaType, "text/event-stream", StringComparison.OrdinalIgnoreCase))
+            {
+                translated = await ReadSseStreamAsync(response.Content, onStreamDelta!, timeoutCts.Token).ConfigureAwait(false);
+            }
+            else
+            {
+                var body = await response.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
+                translated = ExtractContent(body);
+            }
+
             if (string.IsNullOrWhiteSpace(translated))
                 return string.Empty;
 
             translated = translated.Trim();
-            lock (_contextGate)
+            if (!isPartial)
             {
-                _lastSource = englishText.Trim();
-                _lastChinese = translated;
+                lock (_contextGate)
+                {
+                    _lastSource = englishText.Trim();
+                    _lastChinese = translated;
+                }
             }
             return translated;
         }
@@ -220,6 +255,70 @@ public sealed class HttpTranslator : ITranslator, IDisposable
             AppLog.Warn($"[Translate] 请求失败（已忽略）：{ex.Message}");
             return string.Empty;
         }
+    }
+
+    private static async Task<string> ReadSseStreamAsync(
+        HttpContent content,
+        Action<string> onStreamDelta,
+        CancellationToken cancellationToken)
+    {
+        await using var stream = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        var sb = new StringBuilder();
+        var lastEmitTick = Environment.TickCount64;
+
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            var line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+            if (line is null)
+                break;
+            if (!line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var data = line[5..].Trim();
+            if (data.Length == 0 || data == "[DONE]")
+                break;
+
+            var delta = ExtractDeltaContent(data);
+            if (string.IsNullOrEmpty(delta))
+                continue;
+
+            sb.Append(delta);
+            var now = Environment.TickCount64;
+            if (now - lastEmitTick >= 60 || delta.Contains('\n'))
+            {
+                lastEmitTick = now;
+                var current = sb.ToString().Trim();
+                if (!string.IsNullOrEmpty(current))
+                    onStreamDelta(current);
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static string? ExtractDeltaContent(string jsonText)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(jsonText);
+            if (!doc.RootElement.TryGetProperty("choices", out var choices) || choices.GetArrayLength() == 0)
+                return null;
+            var first = choices[0];
+            if (first.TryGetProperty("delta", out var delta) &&
+                delta.TryGetProperty("content", out var content) &&
+                content.ValueKind == JsonValueKind.String)
+                return content.GetString();
+            if (first.TryGetProperty("message", out var msg) &&
+                msg.TryGetProperty("content", out var msgContent) &&
+                msgContent.ValueKind == JsonValueKind.String)
+                return msgContent.GetString();
+        }
+        catch
+        {
+            // 单帧 SSE 解析异常跳过即可，不中断整段流。
+        }
+        return null;
     }
 
     private string BuildUserPrompt(string currentText, string sourceLanguage)
@@ -316,6 +415,9 @@ public sealed class HttpTranslator : ITranslator, IDisposable
 
         [JsonPropertyName("max_tokens")]
         public int? MaxTokens { get; set; }
+
+        [JsonPropertyName("stream")]
+        public bool? Stream { get; set; }
 
         [JsonPropertyName("keep_alive")]
         public string? KeepAlive { get; set; }

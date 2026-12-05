@@ -285,4 +285,96 @@ public sealed class CatalogService
             key = "其他";
         map[key] = map.TryGetValue(key, out var count) ? count + 1 : 1;
     }
+
+    public static string NormalizeChannelMatchName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            return string.Empty;
+        var s = System.Text.RegularExpressions.Regex.Replace(
+            name.Trim(),
+            @"\s*(\([^)]*\)|\[[^\]]*\])",
+            string.Empty);
+        s = System.Text.RegularExpressions.Regex.Replace(
+            s.Trim(),
+            @"\s+(HD|SD|FHD|UHD|4K)$",
+            string.Empty,
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        return s.Trim();
+    }
+
+    public static Channel? FindAlternateSource(
+        IReadOnlyList<Channel> channels,
+        Channel failedChannel,
+        ISet<string> triedUrls,
+        Func<Channel, CheckResult?>? resultProvider = null)
+    {
+        var target = NormalizeChannelMatchName(failedChannel.Name);
+        if (string.IsNullOrEmpty(target))
+            return null;
+
+        return channels
+            .Where(c => !string.IsNullOrWhiteSpace(c.Url) &&
+                        !triedUrls.Contains(c.Url) &&
+                        !string.Equals(c.Url, failedChannel.Url, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(NormalizeChannelMatchName(c.Name), target, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(c =>
+            {
+                var res = resultProvider?.Invoke(c);
+                if (res is { Status: CheckStatus.Online }) return 0;
+                if (res is null || res.Status == CheckStatus.Unknown) return 1;
+                return 2;
+            })
+            .ThenBy(c => resultProvider?.Invoke(c)?.LatencyMs is > 0 and var ms ? ms : int.MaxValue)
+            .FirstOrDefault();
+    }
+
+    public async Task<(List<Channel> Channels, int Added, string? EpgUrl)> MergeCustomM3uAsync(
+        Catalog existingCatalog,
+        string sourcePathOrUrl,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(existingCatalog);
+        if (string.IsNullOrWhiteSpace(sourcePathOrUrl))
+            throw new ArgumentException("请填写有效的本地路径或 M3U 链接", nameof(sourcePathOrUrl));
+
+        var trimmed = sourcePathOrUrl.Trim();
+        string text;
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) &&
+            (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(TimeSpan.FromSeconds(15));
+            text = await _httpClient.GetStringAsync(uri, cts.Token).ConfigureAwait(false);
+        }
+        else if (File.Exists(trimmed))
+        {
+            text = await File.ReadAllTextAsync(trimmed, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            throw new FileNotFoundException("找不到指定的 M3U 文件，或链接格式不正确。", trimmed);
+        }
+
+        var parsed = M3uParser.Parse(text);
+        var seenUrl = existingCatalog.Channels
+            .Select(c => c.Url.Trim())
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var merged = new List<Channel>(existingCatalog.Channels.Count + parsed.Channels.Count);
+        merged.AddRange(existingCatalog.Channels);
+
+        int added = 0;
+        foreach (var ch in parsed.Channels)
+        {
+            if (string.IsNullOrWhiteSpace(ch.Url) || !seenUrl.Add(ch.Url.Trim()))
+                continue;
+            ch.IsCustomImported = true;
+            ch.SearchBlob = BuildSearchBlob(ch);
+            merged.Add(ch);
+            added++;
+        }
+
+        merged = merged.OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase).ToList();
+        return (merged, added, parsed.EpgUrl);
+    }
 }

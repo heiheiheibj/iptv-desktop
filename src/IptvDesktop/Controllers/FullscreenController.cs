@@ -29,6 +29,10 @@ public sealed class FullscreenController : IMessageFilter, IDisposable
     public Action<int>? SwitchChannelRequested { get; set; }
     public Action<int>? AdjustVolumeRequested { get; set; }
     public Action? ToggleMuteRequested { get; set; }
+    public Action? TogglePauseRequested { get; set; }
+    public Action? ToggleRecordRequested { get; set; }
+    public Action? ToggleCaptionRequested { get; set; }
+    public Action? SnapshotRequested { get; set; }
     public Action? StopPlaybackRequested { get; set; }
     public Action? RefreshCatalogRequested { get; set; }
     public Action? FocusSearchRequested { get; set; }
@@ -140,6 +144,32 @@ public sealed class FullscreenController : IMessageFilter, IDisposable
             e.Handled = true;
             return true;
         }
+        if (!IsFullscreen && e.KeyCode == Keys.F12 && isPlayerReady)
+        {
+            SnapshotRequested?.Invoke();
+            e.Handled = true;
+            return true;
+        }
+        if (!IsFullscreen && e.KeyCode == Keys.R &&
+            (e.Control || !IsTypingControlFocused()) && isPlayerReady)
+        {
+            ToggleRecordRequested?.Invoke();
+            e.Handled = true;
+            return true;
+        }
+        if (!IsFullscreen && e.KeyCode == Keys.C && !e.Control && !e.Alt &&
+            !IsTypingControlFocused() && isPlayerReady)
+        {
+            ToggleCaptionRequested?.Invoke();
+            e.Handled = true;
+            return true;
+        }
+        if (!IsFullscreen && e.KeyCode == Keys.Space && IsPlayerFocused() && isPlayerReady)
+        {
+            TogglePauseRequested?.Invoke();
+            e.Handled = true;
+            return true;
+        }
         if (!IsFullscreen && e.KeyCode is Keys.Up or Keys.Down && IsPlayerFocused())
         {
             AdjustVolumeRequested?.Invoke(e.KeyCode == Keys.Up ? 5 : -5);
@@ -179,6 +209,18 @@ public sealed class FullscreenController : IMessageFilter, IDisposable
         {
             case Keys.Escape:
                 Toggle();
+                return true;
+            case Keys.Space:
+                TogglePauseRequested?.Invoke();
+                return true;
+            case Keys.R:
+                ToggleRecordRequested?.Invoke();
+                return true;
+            case Keys.C when (modifiers & (Keys.Control | Keys.Alt)) == 0:
+                ToggleCaptionRequested?.Invoke();
+                return true;
+            case Keys.F12:
+                SnapshotRequested?.Invoke();
                 return true;
             case Keys.M:
                 ToggleMuteRequested?.Invoke();

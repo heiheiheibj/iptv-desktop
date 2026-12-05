@@ -130,6 +130,7 @@ public class SubtitleCoordinatorTests
         var opts = new SubtitleOptions();
         opts.Speech.ModelPath = Path.Combine(Path.GetTempPath(), $"missing-{Guid.NewGuid():N}.bin");
         opts.Speech.MultilingualModelPath = Path.Combine(Path.GetTempPath(), $"missing-{Guid.NewGuid():N}.bin");
+        opts.Speech.CantoneseModelPath = Path.Combine(Path.GetTempPath(), $"missing-{Guid.NewGuid():N}.bin");
 
         Assert.False(SubtitleOptions.IsSubtitleFeatureAvailable(opts));
         Assert.False(SubtitleOptions.HasModelForLanguage(opts, "en"));

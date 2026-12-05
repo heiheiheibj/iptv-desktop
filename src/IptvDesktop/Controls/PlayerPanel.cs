@@ -21,11 +21,19 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
     private readonly Button _btnPause = new();
     private readonly Button _btnStop = new();
     private readonly Button _btnFullscreen = new();
+    private readonly Button _btnRecord = new();
+    private readonly ContextMenuStrip _recordMenu = new();
+    private readonly Button _btnCache = new();
+    private readonly ContextMenuStrip _cacheMenu = new();
     private readonly Button _btnCaption = new();
     private readonly Button _btnMute = new();
     private readonly VolumeSlider _volume = new();
 
+    private int _networkCachingMs = PlayerService.DefaultNetworkCachingMs;
     private bool _isPlaying;
+    private bool _isRecording;
+    private bool _recordConvertMp4;
+    private int _timedRecordMinutes;
     private bool _isPaused;
     private bool _isMuted;
     private bool _isFullscreen;
@@ -37,10 +45,49 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
     public event EventHandler? StopRequested;
     public event EventHandler? CaptionToggleRequested;
     public event EventHandler? CaptionSettingsRequested;
+    public event EventHandler<int>? NetworkCachingChanged;
+    public event EventHandler? RecordToggleRequested;
+    public event EventHandler? OpenRecordingsFolderRequested;
+    public event EventHandler? ChangeRecordingFolderRequested;
+    public event EventHandler<bool>? RecordConvertMp4Changed;
+    public event EventHandler<int>? TimedRecordMinutesChanged;
+    public event EventHandler? SnapshotRequested;
 
     public PlayerService? Player { get; set; }
 
     public VideoView View { get; }
+
+    public void SetRecordConvertMp4(bool enabled) => _recordConvertMp4 = enabled;
+    public void SetTimedRecordMinutes(int minutes) => _timedRecordMinutes = Math.Max(0, minutes);
+
+    public void SetRecordingState(bool recording, TimeSpan elapsed)
+    {
+        _isRecording = recording;
+        if (recording)
+        {
+            _btnRecord.Text = $"● {(int)elapsed.TotalMinutes:00}:{elapsed.Seconds:00}";
+            _btnRecord.BackColor = Theme.Error;
+            _btnRecord.ForeColor = Theme.OnAccentText;
+            _btnRecord.FlatAppearance.BorderColor = Theme.Error;
+            _btnRecord.FlatAppearance.MouseOverBackColor = Theme.ErrorHover;
+        }
+        else
+        {
+            _btnRecord.Text = "录像";
+            _btnRecord.BackColor = Theme.PlayerControl;
+            _btnRecord.ForeColor = Theme.PlayerText;
+            _btnRecord.FlatAppearance.BorderColor = Theme.PlayerBorder;
+            _btnRecord.FlatAppearance.MouseOverBackColor = Theme.PlayerControlHover;
+        }
+        RefreshNowPlayingText();
+    }
+
+    public void SetNetworkCachingMs(int ms)
+    {
+        _networkCachingMs = Math.Clamp(ms, PlayerService.MinNetworkCachingMs, PlayerService.MaxNetworkCachingMs);
+        var sec = Math.Round(_networkCachingMs / 1000.0, 1);
+        _btnCache.Text = $"缓冲 {sec:0.#}s";
+    }
 
     public Rectangle GetVideoScreenBounds() => View.Visible
         ? View.RectangleToScreen(View.ClientRectangle)
@@ -66,6 +113,7 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
         {
             "ja" => "日",
             "ko" => "韩",
+            "yue" => "粤",
             _ => "英"
         };
         _btnCaption.Text = $"字幕·{tag}";
@@ -185,6 +233,17 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
         _btnPause.ForeColor = _isPaused ? Theme.WarningText : Theme.PlayerText;
         _btnPause.FlatAppearance.BorderColor = Theme.PlayerBorder;
         _btnPause.FlatAppearance.MouseOverBackColor = Theme.PlayerControlHover;
+        _btnCache.BackColor = Theme.PlayerControl;
+        _btnCache.ForeColor = Theme.PlayerText;
+        _btnCache.FlatAppearance.BorderColor = Theme.PlayerBorder;
+        _btnCache.FlatAppearance.MouseOverBackColor = Theme.PlayerControlHover;
+        if (!_isRecording)
+        {
+            _btnRecord.BackColor = Theme.PlayerControl;
+            _btnRecord.ForeColor = Theme.PlayerText;
+            _btnRecord.FlatAppearance.BorderColor = Theme.PlayerBorder;
+            _btnRecord.FlatAppearance.MouseOverBackColor = Theme.PlayerControlHover;
+        }
 
         _volume.Invalidate();
         _idleStage.Invalidate();
@@ -213,17 +272,19 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
         };
 
         _controlLayout.Dock = DockStyle.Fill;
-        _controlLayout.ColumnCount = 8;
+        _controlLayout.ColumnCount = 10;
         _controlLayout.RowCount = 1;
         _controlLayout.BackColor = Theme.PlayerElevated;
         _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); // 0: Now playing
         _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 68));  // 1: Caption
-        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 52));  // 2: Pause/Resume
-        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));  // 3: Stop
-        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));  // 4: Mute
-        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 146)); // 5: Volume slider
-        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 56));  // 6: Volume %
-        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 78));  // 7: Fullscreen
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 74));  // 2: Record
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 74));  // 3: Network cache
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 52));  // 4: Pause/Resume
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));  // 5: Stop
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));  // 6: Mute
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 146)); // 7: Volume slider
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 56));  // 8: Volume %
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 78));  // 9: Fullscreen
 
         _nowPlaying.Dock = DockStyle.Fill;
         _nowPlaying.ForeColor = Theme.PlayerMuted;
@@ -249,11 +310,42 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
         _btnCaption.Cursor = Cursors.Hand;
         _btnCaption.Margin = new Padding(4, 8, 0, 8);
         _btnCaption.AccessibleName = "开启或关闭实时字幕";
+        _epgTooltip.SetToolTip(_btnCaption, "左键：开启/关闭实时中文字幕\n右键：选择翻译语言（英文 / 日语 / 韩语 / 粤语）及性能检查");
         _btnCaption.Click += (_, _) => CaptionToggleRequested?.Invoke(this, EventArgs.Empty);
         _btnCaption.MouseDown += (_, e) =>
         {
             if (e.Button == MouseButtons.Right) CaptionSettingsRequested?.Invoke(this, EventArgs.Empty);
         };
+
+        _btnRecord.Text = "录像";
+        _btnRecord.Dock = DockStyle.Fill;
+        _btnRecord.FlatStyle = FlatStyle.Flat;
+        _btnRecord.BackColor = Theme.PlayerControl;
+        _btnRecord.ForeColor = Theme.PlayerText;
+        _btnRecord.Font = Theme.Font(8.5f, FontStyle.Bold);
+        _btnRecord.Cursor = Cursors.Hand;
+        _btnRecord.Margin = new Padding(4, 8, 0, 8);
+        _btnRecord.FlatAppearance.BorderColor = Theme.PlayerBorder;
+        _btnRecord.FlatAppearance.MouseOverBackColor = Theme.PlayerControlHover;
+        _btnRecord.AccessibleName = "开始或停止录像";
+        _btnRecord.Click += (_, _) => RecordToggleRequested?.Invoke(this, EventArgs.Empty);
+        _btnRecord.MouseDown += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Right) ShowRecordMenu();
+        };
+
+        _btnCache.Text = "缓冲 3s";
+        _btnCache.Dock = DockStyle.Fill;
+        _btnCache.FlatStyle = FlatStyle.Flat;
+        _btnCache.BackColor = Theme.PlayerControl;
+        _btnCache.ForeColor = Theme.PlayerText;
+        _btnCache.Font = Theme.Font(8.5f, FontStyle.Bold);
+        _btnCache.Cursor = Cursors.Hand;
+        _btnCache.Margin = new Padding(4, 8, 0, 8);
+        _btnCache.FlatAppearance.BorderColor = Theme.PlayerBorder;
+        _btnCache.FlatAppearance.MouseOverBackColor = Theme.PlayerControlHover;
+        _btnCache.AccessibleName = "调整直播流缓冲时长";
+        _btnCache.Click += (_, _) => ShowCacheMenu();
 
         _btnPause.Text = "暂停";
         _btnPause.Dock = DockStyle.Fill;
@@ -330,13 +422,76 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
 
         _controlLayout.Controls.Add(_nowPlaying, 0, 0);
         _controlLayout.Controls.Add(_btnCaption, 1, 0);
-        _controlLayout.Controls.Add(_btnPause, 2, 0);
-        _controlLayout.Controls.Add(_btnStop, 3, 0);
-        _controlLayout.Controls.Add(_btnMute, 4, 0);
-        _controlLayout.Controls.Add(_volume, 5, 0);
-        _controlLayout.Controls.Add(_volumeLabel, 6, 0);
-        _controlLayout.Controls.Add(_btnFullscreen, 7, 0);
+        _controlLayout.Controls.Add(_btnRecord, 2, 0);
+        _controlLayout.Controls.Add(_btnCache, 3, 0);
+        _controlLayout.Controls.Add(_btnPause, 4, 0);
+        _controlLayout.Controls.Add(_btnStop, 5, 0);
+        _controlLayout.Controls.Add(_btnMute, 6, 0);
+        _controlLayout.Controls.Add(_volume, 7, 0);
+        _controlLayout.Controls.Add(_volumeLabel, 8, 0);
+        _controlLayout.Controls.Add(_btnFullscreen, 9, 0);
         _controlBar.Controls.Add(_controlLayout);
+    }
+
+    private void ShowRecordMenu()
+    {
+        _recordMenu.Items.Clear();
+        _recordMenu.Items.Add("画面截图 (F12)", null, (_, _) => SnapshotRequested?.Invoke(this, EventArgs.Empty));
+        _recordMenu.Items.Add(new ToolStripSeparator());
+        _recordMenu.Items.Add("打开录像文件夹", null, (_, _) => OpenRecordingsFolderRequested?.Invoke(this, EventArgs.Empty));
+        _recordMenu.Items.Add("更改录像保存目录…", null, (_, _) => ChangeRecordingFolderRequested?.Invoke(this, EventArgs.Empty));
+
+        var timedMenu = new ToolStripMenuItem("定时停录");
+        foreach (var (mins, label) in new (int Mins, string Label)[]
+        {
+            (0, "不定时（手动停止）"),
+            (15, "15 分钟后自动停录"),
+            (30, "30 分钟后自动停录"),
+            (60, "60 分钟后自动停录")
+        })
+        {
+            var item = new ToolStripMenuItem(label) { Checked = _timedRecordMinutes == mins };
+            item.Click += (_, _) =>
+            {
+                _timedRecordMinutes = mins;
+                TimedRecordMinutesChanged?.Invoke(this, mins);
+            };
+            timedMenu.DropDownItems.Add(item);
+        }
+        _recordMenu.Items.Add(timedMenu);
+
+        _recordMenu.Items.Add(new ToolStripSeparator());
+        var mp4Item = new ToolStripMenuItem("录完自动无损转存 MP4（需本机 FFmpeg）") { Checked = _recordConvertMp4 };
+        mp4Item.Click += (_, _) =>
+        {
+            _recordConvertMp4 = !_recordConvertMp4;
+            RecordConvertMp4Changed?.Invoke(this, _recordConvertMp4);
+        };
+        _recordMenu.Items.Add(mp4Item);
+        _recordMenu.Show(Cursor.Position);
+    }
+
+    private void ShowCacheMenu()
+    {
+        _cacheMenu.Items.Clear();
+        foreach (var (ms, label) in new (int Ms, string Label)[]
+        {
+            (1000, "1 秒（极速换台）"),
+            (2000, "2 秒（均衡）"),
+            (3000, "3 秒（默认 · 抗抖动）"),
+            (5000, "5 秒（海外台/弱网）"),
+            (8000, "8 秒（极限稳流）")
+        })
+        {
+            var item = new ToolStripMenuItem(label) { Checked = _networkCachingMs == ms };
+            item.Click += (_, _) =>
+            {
+                SetNetworkCachingMs(ms);
+                NetworkCachingChanged?.Invoke(this, ms);
+            };
+            _cacheMenu.Items.Add(item);
+        }
+        _cacheMenu.Show(Cursor.Position);
     }
 
     private static void ConfigureIconButton(Button btn, VectorIconKind kind, string tooltip)
@@ -401,7 +556,8 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
         if (_playingChannel is null)
             return;
         var baseText = $"正在播放：{_playingChannel.Name}  ·  {_playingChannel.CountryDisplay}";
-        _nowPlaying.Text = string.IsNullOrEmpty(_epgText) ? baseText : $"{baseText}  ·  {_epgText}";
+        var prefix = _isRecording ? "[● 正在录像] " : string.Empty;
+        _nowPlaying.Text = prefix + (string.IsNullOrEmpty(_epgText) ? baseText : $"{baseText}  ·  {_epgText}");
     }
 
     /// <summary>设置当前/下一节目信息（由 EPG 服务异步回填）。</summary>
@@ -525,6 +681,18 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
     }
 
     public void HideStatus() => _overlay.Visible = false;
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _osdTimer.Dispose();
+            _cacheMenu.Dispose();
+            _recordMenu.Dispose();
+            _epgTooltip.Dispose();
+        }
+        base.Dispose(disposing);
+    }
 
     private sealed class VolumeSlider : Control
     {

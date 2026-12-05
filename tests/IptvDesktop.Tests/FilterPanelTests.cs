@@ -60,4 +60,29 @@ public class FilterPanelTests
         Assert.Equal("在线", onlineCriteria.StatusFilter);
         Assert.True(onlineCriteria.OnlyOnline);
     }
+
+    [Fact]
+    public void LatencyCombo_UsesRequestedOptionsAndDefaultsToAll()
+    {
+        var panel = new FilterPanel();
+        var field = typeof(FilterPanel).GetField("_latency", BindingFlags.NonPublic | BindingFlags.Instance);
+        var combo = Assert.IsType<ComboBox>(field!.GetValue(panel));
+
+        Assert.Equal(
+            new[] { "全部", "100ms以内", "300ms以内", "500ms以内", "1000ms以内", "2000ms以内", "2000ms以上" },
+            combo.Items.Cast<object>().Select(i => i.ToString()).ToArray());
+        Assert.Equal(0, combo.SelectedIndex);
+        Assert.Null(panel.GetCriteria().LatencyMin);
+        Assert.Null(panel.GetCriteria().LatencyMax);
+
+        combo.SelectedIndex = 3; // 500ms以内
+        var c500 = panel.GetCriteria();
+        Assert.Equal(0, c500.LatencyMin);
+        Assert.Equal(500, c500.LatencyMax);
+
+        combo.SelectedIndex = 6; // 2000ms以上
+        var cOver = panel.GetCriteria();
+        Assert.Equal(2001, cOver.LatencyMin);
+        Assert.Null(cOver.LatencyMax);
+    }
 }

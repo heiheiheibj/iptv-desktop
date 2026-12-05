@@ -11,6 +11,18 @@ public sealed class AppSettings
     public string? ThemeFile { get; set; }
     /// <summary>是否已弹过首次测活引导（避免每次启动都提示）。</summary>
     public bool FirstScanPrompted { get; set; }
+    /// <summary>是否已执行过首次启动字幕与硬件（GPU/CPU/Ollama）自检。</summary>
+    public bool FirstSubtitleCheckDone { get; set; }
+    /// <summary>直播流网络缓冲时长（毫秒），默认 3000ms（3秒）抗网络抖动。</summary>
+    public int NetworkCachingMs { get; set; } = 3000;
+    /// <summary>自定义录像保存目录；为空时默认保存到「系统视频\IPTV录像」。</summary>
+    public string RecordingDirectory { get; set; } = string.Empty;
+    /// <summary>录像结束后是否尝试使用本机 FFmpeg 无损转存为 MP4。</summary>
+    public bool RecordConvertToMp4 { get; set; }
+    /// <summary>上次播放的频道 Key（用于启动自动续播）。</summary>
+    public string LastChannelKey { get; set; } = string.Empty;
+    /// <summary>启动时是否自动续播上次观看的频道。</summary>
+    public bool AutoResumeLastChannel { get; set; } = true;
     /// <summary>上次关闭时的窗口边界（X/Y/宽/高），空串表示未记忆（居中默认）。</summary>
     public string WindowBounds { get; set; } = string.Empty;
     /// <summary>上次关闭时的窗口状态（FormWindowState 的 int 值）。</summary>

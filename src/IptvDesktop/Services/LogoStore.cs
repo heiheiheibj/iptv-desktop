@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.IO.Compression;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -20,8 +21,11 @@ public static class LogoStore
     private const string NormalizedMarkerFile = "logos-normalized-v2.marker";
     private static readonly TimeSpan FailedRetryTtl = TimeSpan.FromDays(7);
     private static readonly string DirectoryPath = ResolveDirectory();
-    /// <summary>发布包内置的台标种子目录（发布脚本从已有缓存拷贝），命中则不再下载。</summary>
+    /// <summary>发布包内置的台标种子目录与压缩包（命中则不再下载）。</summary>
     private static readonly string SeedDirectory = Path.Combine(AppContext.BaseDirectory, "logos-seed");
+    private static readonly string SeedZipPath = Path.Combine(AppContext.BaseDirectory, "logos-seed.zip");
+    private static readonly object _seedZipLock = new();
+    private static ZipArchive? _seedZip;
     /// <summary>种子目录下的文件名集合：Exists 每次扫描上万 URL，改为内存查询避免重复文件 stat。</summary>
     private static HashSet<string> _seedNames = LoadSeedNames();
     /// <summary>进程内下载去重：界面按需加载与后台批量缓存同时命中同一 URL 时只发一次请求。</summary>
@@ -77,8 +81,6 @@ public static class LogoStore
 
     public static string PathFor(string url) => Path.Combine(DirectoryPath, HashName(url));
 
-    private static string SeedPathFor(string url) => Path.Combine(SeedDirectory, HashName(url));
-
     /// <summary>重新扫描种子目录索引（发布包升级或目录中新增文件时调用）。</summary>
     public static void RefreshSeedNames() => Volatile.Write(ref _seedNames, LoadSeedNames());
 
@@ -124,15 +126,89 @@ public static class LogoStore
 
     private static HashSet<string> LoadSeedNames()
     {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            return Directory.Exists(SeedDirectory)
-                ? Directory.GetFiles(SeedDirectory, "*.img").Select(p => Path.GetFileName(p)!).ToHashSet(StringComparer.OrdinalIgnoreCase)
-                : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (Directory.Exists(SeedDirectory))
+            {
+                foreach (var p in Directory.GetFiles(SeedDirectory, "*.img"))
+                    names.Add(Path.GetFileName(p)!);
+            }
         }
         catch
         {
-            return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        try
+        {
+            lock (_seedZipLock)
+            {
+                var archive = GetOrOpenSeedZipLocked();
+                if (archive is not null)
+                {
+                    foreach (var entry in archive.Entries)
+                    {
+                        if (entry.Name.EndsWith(".img", StringComparison.OrdinalIgnoreCase))
+                            names.Add(entry.Name);
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return names;
+    }
+
+    private static ZipArchive? GetOrOpenSeedZipLocked()
+    {
+        if (_seedZip is not null)
+            return _seedZip;
+        if (!File.Exists(SeedZipPath))
+            return null;
+        _seedZip = ZipFile.OpenRead(SeedZipPath);
+        return _seedZip;
+    }
+
+    private static byte[]? TryReadSeedBytes(string fileName)
+    {
+        var rawPath = Path.Combine(SeedDirectory, fileName);
+        var fromDir = TryReadCached(rawPath);
+        if (fromDir is not null)
+            return fromDir;
+
+        try
+        {
+            lock (_seedZipLock)
+            {
+                var entry = GetOrOpenSeedZipLocked()?.GetEntry(fileName);
+                if (entry is null)
+                    return null;
+                using var stream = entry.Open();
+                using var ms = new MemoryStream((int)Math.Min(entry.Length, MaxLogoBytes));
+                stream.CopyTo(ms);
+                return ms.ToArray();
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void TryWriteSeedBytesToCache(byte[] bytes, string cachePath)
+    {
+        try
+        {
+            if (!File.Exists(cachePath))
+            {
+                File.WriteAllBytes(cachePath, bytes);
+                RememberCachedFile(cachePath);
+            }
+        }
+        catch
+        {
         }
     }
 
@@ -142,12 +218,11 @@ public static class LogoStore
         var bytes = TryReadCached(path);
         if (bytes is null)
         {
-            // 用户缓存未命中时回退到发布包种子目录，命中后拷回用户缓存，后续走正常路径。
-            var seedPath = SeedPathFor(url);
-            bytes = TryReadCached(seedPath);
+            // 用户缓存未命中时回退到发布包种子目录或压缩包，命中后写回用户缓存，后续走正常路径。
+            bytes = TryReadSeedBytes(HashName(url));
             if (bytes is null)
                 return null;
-            TryCopySeedToCache(seedPath, path);
+            TryWriteSeedBytesToCache(bytes, path);
         }
 
         try
@@ -188,22 +263,6 @@ public static class LogoStore
         catch
         {
             return null;
-        }
-    }
-
-    private static void TryCopySeedToCache(string seedPath, string cachePath)
-    {
-        try
-        {
-            if (!File.Exists(cachePath))
-            {
-                File.Copy(seedPath, cachePath, overwrite: false);
-                RememberCachedFile(cachePath);
-            }
-        }
-        catch
-        {
-            // 拷贝失败只影响下次加载路径，功能不受影响。
         }
     }
 

@@ -80,6 +80,7 @@ public sealed class Channel
 
     public Dictionary<string, string> Headers { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public int SourceLine { get; set; }
+    public bool IsCustomImported { get; set; }
     public string SearchBlob { get; set; } = string.Empty;
 
     [JsonIgnore]

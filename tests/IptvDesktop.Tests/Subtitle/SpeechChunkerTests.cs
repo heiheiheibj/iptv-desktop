@@ -94,4 +94,28 @@ public class SpeechChunkerTests
         var emitted = chunker.PushSamples(MakeTone(420, 0.031f), 2);
         Assert.Single(emitted);
     }
+
+    [Fact]
+    public void PushSamples_StreamingPreview_EmitsPartialBeforeFinalUtterance()
+    {
+        var chunker = new SpeechChunker(new SubtitleOptions.SpeechOptions
+        {
+            MinSpeechMs = 950,
+            SilenceSplitMs = 260,
+            MaxChunkMs = 3800,
+            OverlapMs = 250,
+            RmsSpeechThreshold = 0.015f,
+            StreamingPreview = true,
+            StreamingIntervalMs = 800
+        });
+
+        var partials = chunker.PushSamples(MakeTone(1600, 0.25f), 5);
+        Assert.Contains(partials, c => c.IsPartial);
+        Assert.All(partials, c => Assert.True(c.IsPartial));
+
+        var finals = chunker.PushSamples(new float[16000 * 300 / 1000], 5);
+        Assert.Single(finals);
+        Assert.False(finals[0].IsPartial);
+        Assert.Equal(partials[0].UtteranceSeq, finals[0].UtteranceSeq);
+    }
 }

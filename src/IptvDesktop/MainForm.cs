@@ -16,6 +16,8 @@ public partial class MainForm : Form
 
     private readonly ContextMenuStrip _themeMenu = new();
     private readonly ContextMenuStrip _favoriteMenu = new();
+    private readonly ContextMenuStrip _importMenu = new();
+    private readonly HashSet<string> _failedUrlsForChannel = new(StringComparer.OrdinalIgnoreCase);
     private readonly FavoriteStore _favorites = new();
     private readonly HistoryStore _history = new();
     private readonly HttpClient _httpClient = CatalogService.CreateHttpClient();
@@ -27,6 +29,7 @@ public partial class MainForm : Form
     private readonly CatalogController _catalogController;
     private readonly CheckController _checkController;
     private readonly CaptionController _captionController;
+    private readonly RecordingController _recordingController;
 
     private PlayerService? _player;
     private Channel? _currentChannel;
@@ -37,11 +40,16 @@ public partial class MainForm : Form
     private bool _gridSortAscending = true;
     private bool _onlyFavorites;
     private bool _onlyRecent;
+    private bool _onlyCustomImported;
     private bool _hasPlaybackFault;
     private bool _isChannelActive;
+    private bool _isAutoFailingOver;
     private string _themeId = "light";
     private string? _themeFile;
     private bool _firstScanPrompted;
+    private bool _firstSubtitleCheckDone;
+    private bool _autoResumeLastChannel = true;
+    private string _lastChannelKey = string.Empty;
 
     public MainForm()
     {
@@ -61,11 +69,24 @@ public partial class MainForm : Form
             this,
             _playerPanel,
             (text, severity, isBackground) => SetStatus(text, severity, isBackground));
+        _recordingController = new RecordingController(
+            this,
+            _playerPanel,
+            (text, severity, isBackground) => SetStatus(text, severity, isBackground));
         _fullscreen = new FullscreenController(this, _outer, _content, _header, _playerPanel)
         {
             SwitchChannelRequested = SwitchChannel,
             AdjustVolumeRequested = AdjustVolume,
             ToggleMuteRequested = ToggleMute,
+            TogglePauseRequested = TogglePause,
+            ToggleRecordRequested = () =>
+                _recordingController.Toggle(_currentChannel, _player?.NetworkCachingMs ?? PlayerService.DefaultNetworkCachingMs),
+            ToggleCaptionRequested = () =>
+            {
+                if (_captionController.IsFeatureAvailable)
+                    _ = _captionController.ToggleAsync(_player);
+            },
+            SnapshotRequested = TakeSnapshot,
             StopPlaybackRequested = StopPlayback,
             RefreshCatalogRequested = () => _ = LoadCatalogAsync(forceRefresh: true),
             FocusSearchRequested = _filterPanel.FocusSearch
@@ -121,13 +142,40 @@ public partial class MainForm : Form
         _playerPanel.CaptionToggleRequested += (_, _) => _ = _captionController.ToggleAsync(_player);
         _playerPanel.CaptionSettingsRequested += (_, _) =>
             _captionController.ShowContextMenu(_player, Cursor.Position);
+        _playerPanel.RecordToggleRequested += (_, _) =>
+            _recordingController.Toggle(_currentChannel, _player?.NetworkCachingMs ?? PlayerService.DefaultNetworkCachingMs);
+        _playerPanel.OpenRecordingsFolderRequested += (_, _) => _recordingController.OpenRecordingsFolder();
+        _playerPanel.ChangeRecordingFolderRequested += (_, _) => _recordingController.ChooseRecordingFolder();
+        _playerPanel.RecordConvertMp4Changed += (_, enabled) =>
+        {
+            _recordingController.SetConvertToMp4(enabled, notifyIfMissingFfmpeg: true);
+            AppSettingsStore.Update(s => s.RecordConvertToMp4 = enabled);
+        };
+        _playerPanel.TimedRecordMinutesChanged += (_, mins) => _recordingController.SetTimedStopMinutes(mins);
+        _playerPanel.SnapshotRequested += (_, _) => TakeSnapshot();
+        _playerPanel.SizeChanged += (_, _) => _recordingController.RefreshOverlayPosition();
+        LocationChanged += (_, _) => _recordingController.RefreshOverlayPosition();
+        _captionController.SubtitleCommitted += text => _recordingController.AppendSubtitle(text);
+        _recordingController.DirectoryChanged += dir => AppSettingsStore.Update(s => s.RecordingDirectory = dir);
+        _playerPanel.NetworkCachingChanged += (_, ms) =>
+        {
+            if (_player is not null)
+                _player.NetworkCachingMs = ms;
+            AppSettingsStore.Update(s => s.NetworkCachingMs = ms);
+            var sec = Math.Round(ms / 1000.0, 1);
+            SetStatus($"直播流提前缓冲已设为 {sec:0.#} 秒（下次换台或重播生效）");
+            _playerPanel.ShowOsd($"直播缓冲：{sec:0.#} 秒（下次换台生效）", 2600);
+        };
 
         _btnRefresh.Click += (_, _) => _ = LoadCatalogAsync(forceRefresh: true);
         _btnCheck.Click += (_, _) => _ = StartCheckAsync(forceAll: (ModifierKeys & Keys.Shift) != 0);
         _btnStop.Click += (_, _) => _checkController.StopScan();
         _btnSummary.Click += (_, _) => ShowSummary();
         _btnTheme.Click += (_, _) => ShowThemeMenu();
+        _btnImport.Click += (_, _) => ShowImportMenu();
         _btnExport.Click += (_, _) => ExportCurrentPlaylist();
+        _btnPerfCheck.Click += (_, _) => _ = _captionController.RunPerformanceCheckAsync(
+            _player, _btnPerfCheck, visible => _playerPanel.SetCaptionButtonVisible(visible));
         _btnFavorites.Click += (_, _) => ToggleFavoritesFilter();
         _btnRecent.Click += (_, _) => ToggleRecentFilter();
 
@@ -299,12 +347,21 @@ public partial class MainForm : Form
         var playerReady = await playerInitTask;
 
         _playerPanel.SetCaptionButtonVisible(_captionController.IsFeatureAvailable);
+        _btnPerfCheck.Visible = _captionController.HasSubtitleAssets;
         if (!playerReady)
             _playerPanel.ShowStatus("播放器初始化失败：请确认 VLC 运行库随程序一起发布。");
 
         _themeId = settings?.ThemeId ?? Theme.Current.Id;
         _themeFile = settings?.ThemeFile;
         _firstScanPrompted = settings?.FirstScanPrompted ?? false;
+        _firstSubtitleCheckDone = settings?.FirstSubtitleCheckDone ?? false;
+        _autoResumeLastChannel = settings?.AutoResumeLastChannel ?? true;
+        _lastChannelKey = settings?.LastChannelKey ?? string.Empty;
+        var cachingMs = settings?.NetworkCachingMs ?? PlayerService.DefaultNetworkCachingMs;
+        _player.NetworkCachingMs = cachingMs;
+        _playerPanel.SetNetworkCachingMs(cachingMs);
+        _recordingController.SetDirectory(settings?.RecordingDirectory);
+        _recordingController.SetConvertToMp4(settings?.RecordConvertToMp4 ?? false);
         _fullscreen.RestoreWindowPlacement(settings);
 
         if (settings is not null && _player.IsReady)
@@ -333,7 +390,51 @@ public partial class MainForm : Form
             await LoadCatalogAsync(forceRefresh: false);
         }
 
-        BeginInvoke(ShowFirstRunCheckPrompt);
+        if (_autoResumeLastChannel &&
+            !string.IsNullOrWhiteSpace(_lastChannelKey) &&
+            _player.IsReady &&
+            _catalogController.CurrentCatalog is { Channels.Count: > 0 } loadedCat)
+        {
+            var lastChannel = loadedCat.Channels.FirstOrDefault(c =>
+                string.Equals(c.Key, _lastChannelKey, StringComparison.OrdinalIgnoreCase));
+            if (lastChannel is not null)
+            {
+                _grid.SelectChannel(lastChannel);
+                BeginInvoke(() => _ = PlayChannelAsync(lastChannel));
+            }
+        }
+
+        BeginInvoke(() => _ = RunFirstLaunchOnboardingAsync());
+    }
+
+    private async Task RunFirstLaunchOnboardingAsync()
+    {
+        ShowFirstRunCheckPrompt();
+        if (IsDisposed || !_captionController.HasSubtitleAssets)
+            return;
+
+        if (_firstSubtitleCheckDone)
+        {
+            await _captionController.RefreshNewlyReadyOllamaOnStartupAsync(
+                _player,
+                visible =>
+                {
+                    if (!IsDisposed)
+                        _playerPanel.SetCaptionButtonVisible(visible);
+                });
+            return;
+        }
+
+        _firstSubtitleCheckDone = true;
+        AppSettingsStore.Update(s => s.FirstSubtitleCheckDone = true);
+        await _captionController.RunFirstLaunchSetupAsync(
+            _player,
+            _btnPerfCheck,
+            visible =>
+            {
+                if (!IsDisposed)
+                    _playerPanel.SetCaptionButtonVisible(visible);
+            });
     }
 
     private void AttachPlayerEvents(PlayerService player)
@@ -422,12 +523,14 @@ public partial class MainForm : Form
     private void StopPlayback()
     {
         _currentChannel = null;
+        _lastChannelKey = string.Empty;
         _hasPlaybackFault = false;
         _isChannelActive = false;
         _playerPanel.SetPlaybackFault(null, isFatal: false);
         _playerPanel.HideStatus();
         _player?.Stop();
         _captionController.OnStopped();
+        _recordingController.Stop(silentIfIdle: true);
         SetStatus("已停止播放");
     }
 
@@ -479,6 +582,7 @@ public partial class MainForm : Form
         NetworkStatus.Changed -= OnNetworkAvailabilityChanged;
         _themeMenu.Dispose();
         _favoriteMenu.Dispose();
+        _importMenu.Dispose();
 
         _history.Flush();
         _checkController.FlushPendingSave();
@@ -492,10 +596,16 @@ public partial class MainForm : Form
             s.ThemeId = _themeId;
             s.ThemeFile = _themeFile;
             s.FirstScanPrompted = _firstScanPrompted;
+            s.FirstSubtitleCheckDone = _firstSubtitleCheckDone;
+            s.RecordingDirectory = _recordingController.Directory;
+            s.RecordConvertToMp4 = _recordingController.ConvertToMp4;
+            s.AutoResumeLastChannel = _autoResumeLastChannel;
+            s.LastChannelKey = _lastChannelKey;
             _fullscreen.SaveWindowPlacement(s);
         });
 
         _fullscreen.Dispose();
+        _recordingController.Dispose();
         _captionController.Dispose();
         _catalogController.CancelAll();
         _checkController.CancelAll();
@@ -611,6 +721,8 @@ public partial class MainForm : Form
             return;
 
         var criteria = _filterPanel.GetCriteria();
+        criteria.IgnoreCountries = _onlyFavorites;
+        criteria.OnlyCustomImported = _onlyCustomImported;
         var filterIds = _onlyFavorites
             ? new HashSet<string>(_favorites.Ids, StringComparer.OrdinalIgnoreCase)
             : _onlyRecent
@@ -672,8 +784,14 @@ public partial class MainForm : Form
         }
     }
 
-    private async Task PlayChannelAsync(Channel channel)
+    private Task PlayChannelAsync(Channel channel) => PlayChannelAsync(channel, isFailover: false);
+
+    private async Task PlayChannelAsync(Channel channel, bool isFailover)
     {
+        if (!isFailover)
+            _failedUrlsForChannel.Clear();
+        if (!string.IsNullOrWhiteSpace(channel.Url))
+            _failedUrlsForChannel.Add(channel.Url);
         _checkController.RefreshSingleChannel(
             channel,
             (int)_numericTimeout.Value * 1000,
@@ -700,7 +818,10 @@ public partial class MainForm : Form
         }
         try
         {
+            if (_recordingController.IsRecording && !string.Equals(_currentChannel?.Key, channel.Key, StringComparison.Ordinal))
+                _recordingController.Stop(silentIfIdle: true);
             _currentChannel = channel;
+            _lastChannelKey = channel.Key;
             _history.Add(channel.Key, channel.Name);
             _hasPlaybackFault = false;
             _isChannelActive = true;
@@ -867,6 +988,8 @@ public partial class MainForm : Form
             _playerPanel.SetPlaybackFault(info.Message, info.IsFatal);
             if (info.State == PlaybackHealthState.Error)
                 _playerPanel.ShowStatus(info.Message);
+            if (info.IsFatal)
+                _ = TryAutoFailoverAsync();
         }
         else
         {
@@ -889,6 +1012,222 @@ public partial class MainForm : Form
         _playerPanel.SetPlaybackFault(message, isFatal: true);
         _playerPanel.ShowStatus(message);
         SetStatus($"✕ {message}", AppStatusSeverity.Error);
+        _ = TryAutoFailoverAsync();
+    }
+
+    private async Task TryAutoFailoverAsync()
+    {
+        if (IsDisposed || _isAutoFailingOver || _currentChannel is null || _recordingController.IsRecording)
+            return;
+        if (_failedUrlsForChannel.Count >= 3)
+            return;
+
+        var channels = _catalogController.CurrentCatalog?.Channels;
+        if (channels is null || channels.Count == 0)
+            return;
+
+        var alt = CatalogService.FindAlternateSource(
+            channels,
+            _currentChannel,
+            _failedUrlsForChannel,
+            _checkController.TryGetResult);
+        if (alt is null)
+            return;
+
+        _isAutoFailingOver = true;
+        try
+        {
+            SetStatus($"⚠ 当前线路中断，自动切换备用源：{alt.Name}", AppStatusSeverity.Warning);
+            _playerPanel.ShowOsd($"线路异常，自动切换备用源：{alt.Name}", 2800);
+            if (!_fullscreen.IsFullscreen)
+                _grid.SelectChannel(alt);
+            await PlayChannelAsync(alt, isFailover: true);
+        }
+        finally
+        {
+            _isAutoFailingOver = false;
+        }
+    }
+
+    private void TakeSnapshot()
+    {
+        if (_player is null || !_player.IsReady || _currentChannel is null)
+        {
+            _playerPanel.ShowOsd("请先播放频道后再截图", 2000);
+            return;
+        }
+
+        var path = _player.TakeSnapshot(null, _currentChannel.Name);
+        if (string.IsNullOrEmpty(path))
+        {
+            _playerPanel.ShowOsd("截图失败（画面尚未就绪）", 2200);
+            SetStatus("画面截图失败（请确认视频已出画面）", AppStatusSeverity.Warning);
+            return;
+        }
+
+        _playerPanel.ShowOsd($"已截图：{Path.GetFileName(path)}", 2400);
+        SetStatus($"画面截图已保存：{path}", AppStatusSeverity.Playing);
+    }
+
+    private void ShowImportMenu()
+    {
+        _importMenu.Items.Clear();
+        _importMenu.Items.Add("更新在线片源 (F5)", null, (_, _) => _ = LoadCatalogAsync(forceRefresh: true));
+        _importMenu.Items.Add("分类统计摘要…", null, (_, _) => ShowSummary());
+        _importMenu.Items.Add(new ToolStripSeparator());
+        _importMenu.Items.Add("导入本地 M3U / M3U8 文件…", null, (_, _) => _ = ImportLocalM3uAsync());
+        _importMenu.Items.Add("导入 M3U 订阅链接 (URL)…", null, (_, _) => _ = ImportUrlM3uAsync());
+
+        var customOnlyItem = new ToolStripMenuItem("只看自定义导入频道")
+        {
+            Checked = _onlyCustomImported
+        };
+        customOnlyItem.Click += (_, _) =>
+        {
+            _onlyCustomImported = !_onlyCustomImported;
+            if (_onlyCustomImported)
+            {
+                _onlyFavorites = false;
+                _onlyRecent = false;
+                UpdateToggleButtons();
+            }
+            _ = ApplyFilterAsync();
+            SetStatus(_onlyCustomImported ? "筛选模式：仅显示自定义导入频道" : "已恢复显示全部来源频道");
+        };
+        _importMenu.Items.Add(customOnlyItem);
+
+        _importMenu.Items.Add(new ToolStripSeparator());
+        var resumeItem = new ToolStripMenuItem("启动时自动续播上次观看频道")
+        {
+            Checked = _autoResumeLastChannel
+        };
+        resumeItem.Click += (_, _) =>
+        {
+            _autoResumeLastChannel = !_autoResumeLastChannel;
+            AppSettingsStore.Update(s => s.AutoResumeLastChannel = _autoResumeLastChannel);
+            SetStatus(_autoResumeLastChannel ? "已开启：启动自动续播上次频道" : "已关闭：启动保持待机画面");
+        };
+        _importMenu.Items.Add(resumeItem);
+
+        _importMenu.Items.Add(new ToolStripSeparator());
+        _importMenu.Items.Add("重新加载内置片源（清除自定义合入）", null, (_, _) => _ = ReloadBundledCatalogAsync());
+        _importMenu.Show(_btnImport, new Point(0, _btnImport.Height + 4));
+    }
+
+    private async Task ImportLocalM3uAsync()
+    {
+        using var dialog = new OpenFileDialog
+        {
+            Title = "导入本地 M3U 播放列表",
+            Filter = "M3U 播放列表 (*.m3u;*.m3u8)|*.m3u;*.m3u8|所有文件 (*.*)|*.*"
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+            return;
+        await MergeM3uSourceAsync(dialog.FileName);
+    }
+
+    private async Task ImportUrlM3uAsync()
+    {
+        var url = PromptForInputText("导入 M3U 订阅链接", "请输入 http:// 或 https:// 开头的 M3U 播放列表地址：");
+        if (string.IsNullOrWhiteSpace(url))
+            return;
+        await MergeM3uSourceAsync(url.Trim());
+    }
+
+    private async Task MergeM3uSourceAsync(string source)
+    {
+        try
+        {
+            SetStatus($"正在读取片源：{source}…");
+            var added = await _catalogController.ImportCustomM3uAsync(source, merged =>
+            {
+                ApplyCatalog(merged);
+                _ = ApplyFilterAsync();
+            });
+            SetStatus(added > 0
+                ? $"已合入 {added:N0} 个新频道并保存到本地目录"
+                : "未发现新的不重复频道（已全部存在）");
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"导入片源失败：{ex.Message}", AppStatusSeverity.Warning);
+            MessageBox.Show(this, $"导入片源失败：\n{ex.Message}", "导入片源", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    private async Task ReloadBundledCatalogAsync()
+    {
+        var bundled = CatalogService.BundledM3uPath;
+        if (!File.Exists(bundled))
+        {
+            SetStatus("未找到随包内置 M3U，将尝试从默认网络源重新加载");
+            await LoadCatalogAsync(forceRefresh: true);
+            return;
+        }
+        await _catalogController.LoadAsync(
+            forceRefresh: false,
+            enabled => _btnRefresh.Enabled = enabled,
+            catalog =>
+            {
+                ApplyCatalog(catalog);
+                _ = ApplyFilterAsync();
+            },
+            _ => { });
+    }
+
+    private string? PromptForInputText(string title, string prompt)
+    {
+        using var dlg = new Form
+        {
+            Text = title,
+            StartPosition = FormStartPosition.CenterParent,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            ShowInTaskbar = false,
+            ClientSize = new Size(460, 148),
+            BackColor = Theme.Surface,
+            ForeColor = Theme.Text
+        };
+        var lbl = new Label
+        {
+            Text = prompt,
+            Location = new Point(16, 16),
+            AutoSize = true,
+            ForeColor = Theme.Text
+        };
+        var box = new TextBox
+        {
+            Location = new Point(16, 44),
+            Width = 428,
+            BackColor = Theme.SurfaceMuted,
+            ForeColor = Theme.Text,
+            BorderStyle = BorderStyle.FixedSingle
+        };
+        var ok = new Button
+        {
+            Text = "确定导入",
+            DialogResult = DialogResult.OK,
+            Location = new Point(256, 94),
+            Size = new Size(92, 32),
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Theme.Primary,
+            ForeColor = Theme.OnAccentText
+        };
+        var cancel = new Button
+        {
+            Text = "取消",
+            DialogResult = DialogResult.Cancel,
+            Location = new Point(356, 94),
+            Size = new Size(88, 32),
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Theme.SurfaceMuted,
+            ForeColor = Theme.Text
+        };
+        dlg.AcceptButton = ok;
+        dlg.CancelButton = cancel;
+        dlg.Controls.AddRange(new Control[] { lbl, box, ok, cancel });
+        return dlg.ShowDialog(this) == DialogResult.OK ? box.Text : null;
     }
 
     private void SetStatus(string text) => SetStatus(text, AppStatusSeverity.Normal);

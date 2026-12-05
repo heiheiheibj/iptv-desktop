@@ -3,16 +3,22 @@ using IptvDesktop.Services;
 
 namespace IptvDesktop.Translation;
 
-public sealed record TranslatedSubtitle(string ChineseText, long GenerationId, long RequestMs);
+public sealed record TranslatedSubtitle(
+    string ChineseText,
+    long GenerationId,
+    long RequestMs,
+    bool IsPartial = false,
+    bool IsStreamingChunk = false,
+    long UtteranceSeq = 0,
+    string SourceText = "");
 
 /// <summary>
 /// Single-worker translation scheduler with a capacity-1 overwrite pending slot.
-/// Never dispatches concurrent HTTP requests; newer English utterances overwrite unstarted stale ones
-/// to prevent subtitle delay avalanche. Cancels in-flight request immediately on channel switch/stop.
+/// Supports incremental SSE streaming updates and shields finalized utterances from partial overwrites.
 /// </summary>
 public sealed class TranslationWorker : IDisposable
 {
-    private sealed record PendingRequest(string EnglishText, long GenerationId);
+    private sealed record PendingRequest(string EnglishText, long GenerationId, bool IsPartial, long UtteranceSeq);
 
     private readonly ITranslator _translator;
     private readonly Func<long> _getGenerationId;
@@ -48,7 +54,7 @@ public sealed class TranslationWorker : IDisposable
 
     public void SetPaused(bool paused) => _paused = paused;
 
-    public void Enqueue(string englishText, long generationId)
+    public void Enqueue(string englishText, long generationId, bool isPartial = false, long utteranceSeq = 0)
     {
         if (_disposed || _paused || string.IsNullOrWhiteSpace(englishText))
             return;
@@ -61,9 +67,13 @@ public sealed class TranslationWorker : IDisposable
         bool overwritten = false;
         lock (_slotGate)
         {
+            // 若待翻译槽位里已有一句完整定稿，且新来的是更旧/同句草稿，则保留定稿不覆盖。
+            if (_pendingSlot is { IsPartial: false } existing && isPartial && utteranceSeq <= existing.UtteranceSeq)
+                return;
+
             if (_pendingSlot is not null)
                 overwritten = true;
-            _pendingSlot = new PendingRequest(englishText, generationId);
+            _pendingSlot = new PendingRequest(englishText, generationId, isPartial, utteranceSeq);
         }
 
         if (overwritten)
@@ -124,7 +134,18 @@ public sealed class TranslationWorker : IDisposable
                     }
 
                     var sw = Stopwatch.StartNew();
-                    string chinese = await _translator.TranslateAsync(item.EnglishText, requestCts!.Token).ConfigureAwait(false);
+                    string chinese = await _translator.TranslateAsync(
+                        item.EnglishText,
+                        item.IsPartial,
+                        streamedText =>
+                        {
+                            if (_paused || item.GenerationId != _getGenerationId())
+                                return;
+                            SubtitleTranslated?.Invoke(new TranslatedSubtitle(
+                                streamedText, item.GenerationId, sw.ElapsedMilliseconds,
+                                item.IsPartial, IsStreamingChunk: true, item.UtteranceSeq, item.EnglishText));
+                        },
+                        requestCts!.Token).ConfigureAwait(false);
                     sw.Stop();
 
                     if (item.GenerationId != _getGenerationId())
@@ -136,12 +157,13 @@ public sealed class TranslationWorker : IDisposable
                     if (string.IsNullOrWhiteSpace(chinese) || _paused)
                         continue;
 
-                    AppLog.Info($"[Translate] RequestMs={sw.ElapsedMilliseconds} Chinese={chinese}");
-                    SubtitleTranslated?.Invoke(new TranslatedSubtitle(chinese.Trim(), item.GenerationId, sw.ElapsedMilliseconds));
+                    AppLog.Info($"[Translate] {(item.IsPartial ? "Partial" : "Final")} Seq={item.UtteranceSeq} RequestMs={sw.ElapsedMilliseconds} Chinese={chinese}");
+                    SubtitleTranslated?.Invoke(new TranslatedSubtitle(
+                        chinese.Trim(), item.GenerationId, sw.ElapsedMilliseconds,
+                        item.IsPartial, IsStreamingChunk: false, item.UtteranceSeq, item.EnglishText));
                 }
                 catch (OperationCanceledException)
                 {
-                    // Cancelled by channel switch, stop, or shutdown.
                 }
                 catch (Exception ex)
                 {

@@ -176,30 +176,37 @@ public sealed class SubtitleForm : Form
         UpdateAnchorBounds(videoScreenBounds);
     }
 
-    public void ShowSubtitle(string chineseText)
+    public void ShowSubtitle(string chineseText) => ShowSubtitle(chineseText, immediate: false);
+
+    public void ShowSubtitle(string chineseText, bool immediate)
     {
         if (IsDisposed || string.IsNullOrWhiteSpace(chineseText))
             return;
 
-        if (DispatchToUiThread(() => ShowSubtitle(chineseText)))
+        if (DispatchToUiThread(() => ShowSubtitle(chineseText, immediate)))
             return;
 
-        string normalized = ClampLines(chineseText.Trim(), _options.MaxLines);
+        string normalized = ClampLines(
+            chineseText.Trim(),
+            _options.ShowBilingual ? Math.Max(_options.MaxLines, 3) : _options.MaxLines);
         if (string.IsNullOrEmpty(normalized))
             return;
 
-        var now = DateTime.UtcNow;
-        if (Visible && !string.IsNullOrEmpty(_label.Text))
+        if (!immediate)
         {
-            double elapsedMs = (now - _shownAtUtc).TotalMilliseconds;
-            if (elapsedMs < _options.MinDisplayMs)
+            var now = DateTime.UtcNow;
+            if (Visible && !string.IsNullOrEmpty(_label.Text))
             {
-                _pendingText = normalized;
-                int remainingMs = Math.Max(30, (int)Math.Ceiling(_options.MinDisplayMs - elapsedMs));
-                _minTimer.Stop();
-                _minTimer.Interval = remainingMs;
-                _minTimer.Start();
-                return;
+                double elapsedMs = (now - _shownAtUtc).TotalMilliseconds;
+                if (elapsedMs < _options.MinDisplayMs)
+                {
+                    _pendingText = normalized;
+                    int remainingMs = Math.Max(30, (int)Math.Ceiling(_options.MinDisplayMs - elapsedMs));
+                    _minTimer.Stop();
+                    _minTimer.Interval = remainingMs;
+                    _minTimer.Start();
+                    return;
+                }
             }
         }
 
@@ -250,9 +257,10 @@ public sealed class SubtitleForm : Form
         if (_hasCustomPosition)
             return;
 
+        int effectiveLines = _options.ShowBilingual ? Math.Max(_options.MaxLines, 3) : _options.MaxLines;
         int width = Math.Clamp(videoScreenBounds.Width - 64, 240, 960);
         int lineHeight = Math.Max(20, (int)Math.Ceiling(_label.Font.GetHeight()) + 4);
-        int height = Math.Clamp(lineHeight * _options.MaxLines + 14, 42, Math.Max(56, videoScreenBounds.Height / 3));
+        int height = Math.Clamp(lineHeight * effectiveLines + 14, 42, Math.Max(56, videoScreenBounds.Height / 3));
         int x = videoScreenBounds.X + (videoScreenBounds.Width - width) / 2;
         int y = videoScreenBounds.Bottom - height - Math.Max(10, videoScreenBounds.Height / 20);
 

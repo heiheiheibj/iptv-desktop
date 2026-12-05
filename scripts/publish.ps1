@@ -88,18 +88,37 @@ if (Test-Path $m3uSrc) {
 }
 
 Write-Host 'Bundling logo seed cache into stage...'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 if (Test-Path $logoSeedSrc) {
     Get-ChildItem $logoSeedSrc -Filter '*.img' | ForEach-Object {
         $dst = Join-Path $seedStore $_.Name
         if (-not (Test-Path $dst)) { Copy-Item $_.FullName $dst }
     }
 }
-$logoSeedOut = Join-Path $stage 'logos-seed'
-New-Item -ItemType Directory -Path $logoSeedOut -Force | Out-Null
-Get-ChildItem $seedStore -Filter '*.img' | ForEach-Object { Copy-Item $_.FullName $logoSeedOut -Force }
-$seedFiles = Get-ChildItem $logoSeedOut -Filter '*.img'
-$seedSizeMB = [math]::Round((($seedFiles | Measure-Object Length -Sum).Sum) / 1MB, 1)
-Write-Host ("Logo seed bundled: {0} files, {1} MB" -f $seedFiles.Count, $seedSizeMB)
+$seedZipOut = Join-Path $stage 'logos-seed.zip'
+if (Test-Path $seedZipOut) { Remove-Item $seedZipOut -Force }
+$seedCount = (Get-ChildItem $seedStore -Filter '*.img').Count
+if ($seedCount -gt 0) {
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $seedStore,
+        $seedZipOut,
+        [System.IO.Compression.CompressionLevel]::Fastest,
+        $false)
+    $zipSizeMB = [math]::Round(((Get-Item $seedZipOut).Length) / 1MB, 1)
+    Write-Host ("Logo seed bundled: {0} files -> logos-seed.zip ({1} MB)" -f $seedCount, $zipSizeMB)
+} else {
+    Write-Host 'Logo seed store empty; skipped logos-seed.zip.'
+}
+
+function Copy-StageToTarget {
+    param([string]$TargetDir)
+
+    New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
+    & robocopy $stage $TargetDir /MIR /R:3 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+    if ($LASTEXITCODE -ge 8) {
+        throw "robocopy failed for $TargetDir (exit code $LASTEXITCODE)"
+    }
+}
 
 function Copy-SubtitleBundle {
     param(
@@ -107,7 +126,7 @@ function Copy-SubtitleBundle {
         [bool]$IncludeMultilingual
     )
 
-    Copy-Item $stage $TargetDir -Recurse -Force
+    Copy-StageToTarget -TargetDir $TargetDir
 
     $cfgSrc = Join-Path $root 'Config'
     if (Test-Path $cfgSrc) {
@@ -125,55 +144,69 @@ function Copy-SubtitleBundle {
     }
 
     if ($IncludeMultilingual) {
-        $small = Join-Path $root 'Models\ggml-small.bin'
-        if (Test-Path $small) {
-            Copy-Item $small (Join-Path $modelsOut 'ggml-small.bin') -Force
-            Write-Host "Bundled Models/ggml-small.bin -> $TargetDir"
-        } else {
-            Write-Warning 'Models/ggml-small.bin not found; Japanese/Korean subtitle recognition will be unavailable.'
+        foreach ($extra in @('ggml-small.bin', 'ggml-small-cantonese.bin')) {
+            $src = Join-Path $root "Models\$extra"
+            if (Test-Path $src) {
+                Copy-Item $src (Join-Path $modelsOut $extra) -Force
+                Write-Host "Bundled Models/$extra -> $TargetDir"
+            } else {
+                Write-Warning "Models/$extra not found; some languages may fall back."
+            }
         }
     }
 
-    $whisperOut = Join-Path $TargetDir 'runtimes\win-x64'
-    $whisperPkgDir = Get-ChildItem (Join-Path $env:USERPROFILE '.nuget\packages\whisper.net.runtime') -Directory -ErrorAction SilentlyContinue |
-        Sort-Object Name -Descending |
-        Select-Object -First 1
-    if ($whisperPkgDir) {
-        $whisperSrc = Join-Path $whisperPkgDir.FullName 'build\win-x64'
-        if (Test-Path (Join-Path $whisperSrc 'whisper.dll')) {
-            New-Item -ItemType Directory -Force -Path $whisperOut | Out-Null
-            Copy-Item (Join-Path $whisperSrc '*.dll') $whisperOut -Force
-            Write-Host "Bundled Whisper.net.Runtime win-x64 DLLs -> $TargetDir"
+    foreach ($runtime in @(
+        @{ Package = 'whisper.net.runtime'; RelTarget = 'runtimes\win-x64'; Label = 'Whisper CPU win-x64 DLLs' },
+        @{ Package = 'whisper.net.runtime.vulkan'; RelTarget = 'runtimes\vulkan\win-x64'; Label = 'Whisper Vulkan GPU win-x64 DLLs' }
+    )) {
+        $pkgDir = Get-ChildItem (Join-Path $env:USERPROFILE ".nuget\packages\$($runtime.Package)") -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending |
+            Select-Object -First 1
+        if ($pkgDir) {
+            $srcDir = Join-Path $pkgDir.FullName 'build\win-x64'
+            if (Test-Path (Join-Path $srcDir 'whisper.dll')) {
+                $dstDir = Join-Path $TargetDir $runtime.RelTarget
+                New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+                Copy-Item (Join-Path $srcDir '*.dll') $dstDir -Force
+                Write-Host "Bundled $($runtime.Label) -> $TargetDir"
+            }
         }
     }
 }
 
 if ($Variant -in @('All', 'Lite')) {
     Write-Host "Creating Lite edition -> $liteOut"
-    Copy-Item $stage $liteOut -Recurse -Force
+    Copy-StageToTarget -TargetDir $liteOut
 }
 
 if ($Variant -in @('All', 'Subtitle')) {
     Write-Host "Creating Subtitle (English base.en) edition -> $subtitleOut"
     Copy-SubtitleBundle -TargetDir $subtitleOut -IncludeMultilingual $false
 
-    # 分离日韩语多语种模型扩展包，控制字幕版基础包体积
-    $smallModel = Join-Path $root 'Models\ggml-small.bin'
-    if (Test-Path $smallModel) {
-        $addonModels = Join-Path $addonOut 'Models'
-        New-Item -ItemType Directory -Force -Path $addonModels | Out-Null
-        Copy-Item $smallModel (Join-Path $addonModels 'ggml-small.bin') -Force
+    # 分离日韩粤语多语种模型扩展包，控制字幕版基础包体积
+    $addonModels = Join-Path $addonOut 'Models'
+    $copiedAddon = $false
+    foreach ($extra in @('ggml-small.bin', 'ggml-small-cantonese.bin')) {
+        $srcModel = Join-Path $root "Models\$extra"
+        if (Test-Path $srcModel) {
+            New-Item -ItemType Directory -Force -Path $addonModels | Out-Null
+            Copy-Item $srcModel (Join-Path $addonModels $extra) -Force
+            $copiedAddon = $true
+        }
+    }
+    if ($copiedAddon) {
         @'
-IPTV 播放器 — 日语 / 韩语字幕扩展模型包
-==========================================
+IPTV 播放器 — 日语 / 韩语 / 粤语字幕扩展模型包
+=================================================
 
 使用方法：
-1. 将本文件夹内的 Models 目录复制到「IPTV-字幕版」根目录中合并（确保生成 Models\ggml-small.bin）。
+1. 将本文件夹内的 Models 目录复制到「IPTV-字幕版」根目录中合并。
 2. 启动播放器，右键点击底部「字幕」按钮，即可切换：
    - 识别语言：日语 (ja · small)
    - 识别语言：韩语 (ko · small)
+   - 识别语言：粤语 (yue · 社区微调)
 '@ | Set-Content (Join-Path $addonOut '使用说明.txt') -Encoding UTF8
-        Write-Host "Created Japanese/Korean addon pack -> $addonOut"
+        Write-Host "Created Japanese/Korean/Cantonese addon pack -> $addonOut"
     }
 }
 

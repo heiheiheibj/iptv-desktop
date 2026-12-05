@@ -21,10 +21,11 @@ public static class ChannelListFilter
         CancellationToken token)
     {
         var list = new List<Channel>(Math.Min(source.Count, 1024));
-        var hasCountry = criteria.Countries.Count > 0;
+        var hasQuery = !string.IsNullOrWhiteSpace(criteria.Query);
+        // 有搜索词、收藏夹视图或只看自定义导入源时跨地区全局筛选，但仍受分类与语言约束。
+        var hasCountry = !criteria.IgnoreCountries && !criteria.OnlyCustomImported && !hasQuery && criteria.Countries.Count > 0;
         var hasCategory = criteria.Categories.Count > 0;
         var hasLanguage = criteria.Languages.Count > 0;
-        var hasQuery = !string.IsNullOrWhiteSpace(criteria.Query);
         var hasLatency = criteria.LatencyMin is not null || criteria.LatencyMax is not null;
 
         for (var i = 0; i < source.Count; i++)
@@ -33,6 +34,8 @@ public static class ChannelListFilter
                 token.ThrowIfCancellationRequested();
 
             var c = source[i];
+            if (criteria.OnlyCustomImported && !c.IsCustomImported)
+                continue;
             if (hasCountry && !criteria.Countries.Contains(c.Country))
                 continue;
 
