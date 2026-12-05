@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet('All', 'Lite', 'Subtitle')]
+    [ValidateSet('All', 'Lite', 'Subtitle', 'Full')]
     [string]$Variant = 'All'
 )
 
@@ -10,6 +10,7 @@ $publishRoot = Join-Path $root 'publish'
 $stage = Join-Path $publishRoot '_stage'
 $liteOut = Join-Path $publishRoot 'IPTV-纯净版'
 $subtitleOut = Join-Path $publishRoot 'IPTV-字幕版'
+$fullOut = Join-Path $publishRoot 'IPTV-完整翻译版'
 $addonOut = Join-Path $publishRoot 'IPTV-日韩语字幕扩展包'
 $seedStore = Join-Path $publishRoot 'logo-seed-store'
 $logoSeedSrc = Join-Path $env:LOCALAPPDATA 'IptvDesktop\v1\logos'
@@ -49,6 +50,7 @@ if ($Variant -in @('All', 'Subtitle')) {
         if (Test-Path $dir) { cmd /c rd /s /q $dir }
     }
 }
+if ($Variant -eq 'Full' -and (Test-Path $fullOut)) { cmd /c rd /s /q $fullOut }
 
 Write-Host 'Publishing self-contained single-file app to stage...'
 & dotnet publish $project -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o $stage
@@ -99,31 +101,40 @@ $seedFiles = Get-ChildItem $logoSeedOut -Filter '*.img'
 $seedSizeMB = [math]::Round((($seedFiles | Measure-Object Length -Sum).Sum) / 1MB, 1)
 Write-Host ("Logo seed bundled: {0} files, {1} MB" -f $seedFiles.Count, $seedSizeMB)
 
-if ($Variant -in @('All', 'Lite')) {
-    Write-Host "Creating Lite edition -> $liteOut"
-    Copy-Item $stage $liteOut -Recurse -Force
-}
+function Copy-SubtitleBundle {
+    param(
+        [string]$TargetDir,
+        [bool]$IncludeMultilingual
+    )
 
-if ($Variant -in @('All', 'Subtitle')) {
-    Write-Host "Creating Subtitle (English base.en) edition -> $subtitleOut"
-    Copy-Item $stage $subtitleOut -Recurse -Force
+    Copy-Item $stage $TargetDir -Recurse -Force
 
     $cfgSrc = Join-Path $root 'Config'
     if (Test-Path $cfgSrc) {
-        Copy-Item $cfgSrc (Join-Path $subtitleOut 'Config') -Recurse -Force
+        Copy-Item $cfgSrc (Join-Path $TargetDir 'Config') -Recurse -Force
     }
 
-    $modelsOut = Join-Path $subtitleOut 'Models'
+    $modelsOut = Join-Path $TargetDir 'Models'
     New-Item -ItemType Directory -Force -Path $modelsOut | Out-Null
     $baseEn = Join-Path $root 'Models\ggml-base.en.bin'
     if (Test-Path $baseEn) {
         Copy-Item $baseEn (Join-Path $modelsOut 'ggml-base.en.bin') -Force
-        Write-Host 'Bundled Models/ggml-base.en.bin into Subtitle edition'
+        Write-Host "Bundled Models/ggml-base.en.bin -> $TargetDir"
     } else {
-        Write-Warning 'Models/ggml-base.en.bin not found; Subtitle edition will fall back to Lite mode.'
+        Write-Warning 'Models/ggml-base.en.bin not found; English subtitle recognition will be unavailable.'
     }
 
-    $whisperOut = Join-Path $subtitleOut 'runtimes\win-x64'
+    if ($IncludeMultilingual) {
+        $small = Join-Path $root 'Models\ggml-small.bin'
+        if (Test-Path $small) {
+            Copy-Item $small (Join-Path $modelsOut 'ggml-small.bin') -Force
+            Write-Host "Bundled Models/ggml-small.bin -> $TargetDir"
+        } else {
+            Write-Warning 'Models/ggml-small.bin not found; Japanese/Korean subtitle recognition will be unavailable.'
+        }
+    }
+
+    $whisperOut = Join-Path $TargetDir 'runtimes\win-x64'
     $whisperPkgDir = Get-ChildItem (Join-Path $env:USERPROFILE '.nuget\packages\whisper.net.runtime') -Directory -ErrorAction SilentlyContinue |
         Sort-Object Name -Descending |
         Select-Object -First 1
@@ -132,9 +143,19 @@ if ($Variant -in @('All', 'Subtitle')) {
         if (Test-Path (Join-Path $whisperSrc 'whisper.dll')) {
             New-Item -ItemType Directory -Force -Path $whisperOut | Out-Null
             Copy-Item (Join-Path $whisperSrc '*.dll') $whisperOut -Force
-            Write-Host 'Bundled Whisper.net.Runtime win-x64 DLLs into Subtitle edition'
+            Write-Host "Bundled Whisper.net.Runtime win-x64 DLLs -> $TargetDir"
         }
     }
+}
+
+if ($Variant -in @('All', 'Lite')) {
+    Write-Host "Creating Lite edition -> $liteOut"
+    Copy-Item $stage $liteOut -Recurse -Force
+}
+
+if ($Variant -in @('All', 'Subtitle')) {
+    Write-Host "Creating Subtitle (English base.en) edition -> $subtitleOut"
+    Copy-SubtitleBundle -TargetDir $subtitleOut -IncludeMultilingual $false
 
     # 分离日韩语多语种模型扩展包，控制字幕版基础包体积
     $smallModel = Join-Path $root 'Models\ggml-small.bin'
@@ -154,6 +175,11 @@ IPTV 播放器 — 日语 / 韩语字幕扩展模型包
 '@ | Set-Content (Join-Path $addonOut '使用说明.txt') -Encoding UTF8
         Write-Host "Created Japanese/Korean addon pack -> $addonOut"
     }
+}
+
+if ($Variant -eq 'Full') {
+    Write-Host "Creating Full Subtitle & Translation (en/ja/ko) edition -> $fullOut"
+    Copy-SubtitleBundle -TargetDir $fullOut -IncludeMultilingual $true
 }
 
 if (Test-Path $stage) { cmd /c rd /s /q $stage }
