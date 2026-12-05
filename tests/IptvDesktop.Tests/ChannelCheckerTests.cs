@@ -93,6 +93,27 @@ public class ChannelCheckerTests : IDisposable
     }
 
     [Fact]
+    public async Task CheckOneAndQueueSaveAsync_FlushesPendingSaveOnFlush()
+    {
+        using var server = new MiniServer();
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        var checker = new ChannelChecker(http, checkFile: _checkFile);
+        var channel = new Channel
+        {
+            Id = Guid.NewGuid().ToString("N"),
+            Url = $"http://127.0.0.1:{server.Port}/live.m3u8"
+        };
+
+        var result = await checker.CheckOneAndQueueSaveAsync(
+            channel, 3000, new Dictionary<string, CheckResult>(StringComparer.OrdinalIgnoreCase));
+        checker.FlushPendingSave();
+
+        var reloaded = new ChannelChecker(http, checkFile: _checkFile).LoadCached().Results;
+        Assert.Equal(CheckStatus.Online, result.Status);
+        Assert.Equal(CheckStatus.Online, reloaded[channel.Id].Status);
+    }
+
+    [Fact]
     public async Task CheckAsync_MarksInvalidUrl()
     {
         using var http = new HttpClient();

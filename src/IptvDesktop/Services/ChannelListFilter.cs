@@ -118,14 +118,44 @@ public static class ChannelListFilter
 
         if (criteria.SortByLatency)
             return list.OrderBy(c => LatencyRank(results, c))
-                .ThenBy(c => CountryRank(c)).ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(c => c.CountryRank).ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
                 .Take(MaxVisibleRows).ToList();
 
-        // 默认顺序：中国大陆 → 中国香港 → 中国台湾 → 中国澳门 → 其它国家（按名称）→ 频道名。
-        return list.OrderBy(c => CountryRank(c))
-            .ThenBy(c => CountryRank(c) == 4 ? c.CountryDisplay : string.Empty, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
-            .Take(MaxVisibleRows).ToList();
+        // 默认顺序：按 CountryRank 分 5 桶填充，达到 MaxVisibleRows 后跳过剩余桶的排序。
+        var buckets = new List<Channel>[5];
+        for (var i = 0; i < list.Count; i++)
+        {
+            var c = list[i];
+            var rank = c.CountryRank;
+            (buckets[rank] ??= new List<Channel>()).Add(c);
+        }
+
+        var ordered = new List<Channel>(Math.Min(list.Count, MaxVisibleRows));
+        for (var rank = 0; rank < buckets.Length && ordered.Count < MaxVisibleRows; rank++)
+        {
+            var bucket = buckets[rank];
+            if (bucket is null || bucket.Count == 0)
+                continue;
+
+            if (rank < 4)
+            {
+                bucket.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+            }
+            else
+            {
+                bucket.Sort((a, b) =>
+                {
+                    var cmp = StringComparer.OrdinalIgnoreCase.Compare(a.CountryDisplay, b.CountryDisplay);
+                    return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name);
+                });
+            }
+
+            var take = Math.Min(bucket.Count, MaxVisibleRows - ordered.Count);
+            for (var i = 0; i < take; i++)
+                ordered.Add(bucket[i]);
+        }
+
+        return ordered;
     }
 
     private static bool Contains(string? source, string query) =>
@@ -136,29 +166,12 @@ public static class ChannelListFilter
     /// 「开始检测」按此顺序扫描全部频道，让中国频道的结果先出来。
     /// </summary>
     public static List<Channel> OrderForChecking(IEnumerable<Channel> channels) =>
-        channels.OrderBy(CountryRank)
+        channels.OrderBy(c => c.CountryRank)
             .ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
     /// <summary>国家优先级：中国大陆 → 中国香港 → 中国台湾 → 中国澳门 → 其它按名称。</summary>
-    public static int CountryRank(Channel channel)
-    {
-        var country = channel.Country ?? string.Empty;
-        var code = (channel.CountryCode ?? string.Empty).Trim();
-        if (country.Contains("中国大陆") || code.Equals("CN", StringComparison.OrdinalIgnoreCase) ||
-            code.Equals("CHN", StringComparison.OrdinalIgnoreCase))
-            return 0;
-        if (country.Contains("香港") || code.Equals("HK", StringComparison.OrdinalIgnoreCase) ||
-            code.Equals("HKG", StringComparison.OrdinalIgnoreCase))
-            return 1;
-        if (country.Contains("台湾") || code.Equals("TW", StringComparison.OrdinalIgnoreCase) ||
-            code.Equals("TWN", StringComparison.OrdinalIgnoreCase))
-            return 2;
-        if (country.Contains("澳门") || code.Equals("MO", StringComparison.OrdinalIgnoreCase) ||
-            code.Equals("MAC", StringComparison.OrdinalIgnoreCase))
-            return 3;
-        return 4;
-    }
+    public static int CountryRank(Channel channel) => channel.CountryRank;
 
     private static IOrderedEnumerable<Channel> OrderByKey<TKey>(
         IEnumerable<Channel> query, Func<Channel, TKey> key, bool ascending, IComparer<TKey>? comparer = null) =>

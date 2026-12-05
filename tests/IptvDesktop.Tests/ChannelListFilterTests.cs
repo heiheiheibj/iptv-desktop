@@ -193,4 +193,24 @@ public class ChannelListFilterTests
         Assert.Throws<OperationCanceledException>(() =>
             ChannelListFilter.FilterAndSort(channels, new Dictionary<string, CheckResult>(), new FilterCriteria(), null, true, cts.Token));
     }
+
+    [Fact]
+    public void Channel_CachedKeyAndCountryRank_InvalidateOnMutation()
+    {
+        var ch = new Channel
+        {
+            Id = "",
+            Url = "  http://example.com/1  ",
+            Country = "美国",
+            CountryCode = "US"
+        };
+        Assert.Equal("url:http://example.com/1", ch.Key);
+        Assert.Equal(4, ch.CountryRank);
+
+        ch.Id = " cctv1 ";
+        ch.Country = "中国大陆";
+        ch.CountryCode = "CN";
+        Assert.Equal("cctv1", ch.Key);
+        Assert.Equal(0, ch.CountryRank);
+    }
 }

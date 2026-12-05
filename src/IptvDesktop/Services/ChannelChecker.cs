@@ -19,11 +19,15 @@ public sealed class ChannelChecker
     public static readonly TimeSpan FreshTtl = TimeSpan.FromHours(6);
 
     private const string CheckFile = "checks.json";
+    private static readonly TimeSpan DeferredSaveDelay = TimeSpan.FromSeconds(2);
     private readonly HttpClient _httpClient;
     private readonly Func<bool> _isOnline;
     private readonly string _checkFile;
     private readonly object _snapshotLock = new();
     private Dictionary<string, CheckResult>? _latestSnapshot;
+    private IReadOnlyDictionary<string, CheckResult>? _lastMergedSource;
+    private bool _snapshotDirty;
+    private CancellationTokenSource? _saveDebounceCts;
 
     /// <param name="checkFile">结果缓存文件名（测试可注入隔离文件，默认 checks.json）。</param>
     public ChannelChecker(HttpClient httpClient, Func<bool>? isOnline = null, string? checkFile = null)
@@ -134,7 +138,7 @@ public sealed class ChannelChecker
         return new Dictionary<string, CheckResult>(results, StringComparer.OrdinalIgnoreCase);
     }
 
-    /// <summary>只复检单个频道并把合并后的全量结果落盘（双击播放时调用）。</summary>
+    /// <summary>只复检单个频道并把合并后的全量结果立即落盘。</summary>
     public async Task<CheckResult> CheckOneAndSaveAsync(
         Channel channel,
         int timeoutMs,
@@ -144,31 +148,137 @@ public sealed class ChannelChecker
         var result = await CheckOneAsync(channel, timeoutMs, cancellationToken).ConfigureAwait(false);
         await Task.Run(() =>
         {
-            // 进程内快照避免每次全量反序列化；CacheStore 写锁保证并发落盘不互相覆盖。
-            Dictionary<string, CheckResult>? snapshot;
-            lock (_snapshotLock)
-                snapshot = _latestSnapshot;
-            var merged = new Dictionary<string, CheckResult>(snapshot ?? LoadCached().Results,
-                StringComparer.OrdinalIgnoreCase);
-            foreach (var pair in current)
-                merged.TryAdd(pair.Key, pair.Value);
-            merged[channel.Key] = result;
-            SaveResults(merged);
+            UpdateSnapshot(channel.Key, result, current);
+            FlushPendingSave();
         }, CancellationToken.None).ConfigureAwait(false);
         return result;
+    }
+
+    /// <summary>只复检单个频道并更新内存快照，通过 2 秒防抖合并写盘，避免快速换台反复全量序列化。</summary>
+    public async Task<CheckResult> CheckOneAndQueueSaveAsync(
+        Channel channel,
+        int timeoutMs,
+        IReadOnlyDictionary<string, CheckResult> current,
+        CancellationToken cancellationToken = default)
+    {
+        var result = await CheckOneAsync(channel, timeoutMs, cancellationToken).ConfigureAwait(false);
+        UpdateSnapshot(channel.Key, result, current);
+        ScheduleDeferredSave();
+        return result;
+    }
+
+    /// <summary>立即把防抖窗口内待写入的测活结果落盘（退出时调用）。</summary>
+    public void FlushPendingSave()
+    {
+        Dictionary<string, CheckResult>? toWrite = null;
+        CancellationTokenSource? prevCts;
+        lock (_snapshotLock)
+        {
+            prevCts = _saveDebounceCts;
+            _saveDebounceCts = null;
+            if (!_snapshotDirty || _latestSnapshot is null)
+            {
+                prevCts?.Cancel();
+                return;
+            }
+            toWrite = new Dictionary<string, CheckResult>(_latestSnapshot, StringComparer.OrdinalIgnoreCase);
+            _snapshotDirty = false;
+        }
+        prevCts?.Cancel();
+        WriteSnapshot(toWrite);
+    }
+
+    private void UpdateSnapshot(string key, CheckResult result, IReadOnlyDictionary<string, CheckResult> current)
+    {
+        lock (_snapshotLock)
+        {
+            if (_latestSnapshot is not null)
+            {
+                if (!ReferenceEquals(_lastMergedSource, current))
+                {
+                    foreach (var pair in current)
+                        _latestSnapshot.TryAdd(pair.Key, pair.Value);
+                    _lastMergedSource = current;
+                }
+                _latestSnapshot[key] = result;
+                _snapshotDirty = true;
+                return;
+            }
+        }
+
+        var diskFallback = LoadCached().Results;
+        lock (_snapshotLock)
+        {
+            var merged = _latestSnapshot ?? new Dictionary<string, CheckResult>(diskFallback, StringComparer.OrdinalIgnoreCase);
+            if (!ReferenceEquals(_lastMergedSource, current))
+            {
+                foreach (var pair in current)
+                    merged.TryAdd(pair.Key, pair.Value);
+                _lastMergedSource = current;
+            }
+            merged[key] = result;
+            _latestSnapshot = merged;
+            _snapshotDirty = true;
+        }
+    }
+
+    private void ScheduleDeferredSave()
+    {
+        CancellationTokenSource cts;
+        lock (_snapshotLock)
+        {
+            _saveDebounceCts?.Cancel();
+            cts = new CancellationTokenSource();
+            _saveDebounceCts = cts;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(DeferredSaveDelay, cts.Token).ConfigureAwait(false);
+                Dictionary<string, CheckResult>? toWrite = null;
+                lock (_snapshotLock)
+                {
+                    if (!ReferenceEquals(_saveDebounceCts, cts) || !_snapshotDirty || _latestSnapshot is null)
+                        return;
+                    toWrite = new Dictionary<string, CheckResult>(_latestSnapshot, StringComparer.OrdinalIgnoreCase);
+                    _snapshotDirty = false;
+                    _saveDebounceCts = null;
+                }
+                WriteSnapshot(toWrite);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn($"测活结果延迟写盘失败：{ex.Message}");
+            }
+        });
     }
 
     public void SaveResults(IReadOnlyDictionary<string, CheckResult> results)
     {
         var snapshot = new Dictionary<string, CheckResult>(results, StringComparer.OrdinalIgnoreCase);
+        CancellationTokenSource? prevCts;
         lock (_snapshotLock)
+        {
+            prevCts = _saveDebounceCts;
+            _saveDebounceCts = null;
             _latestSnapshot = snapshot;
+            _snapshotDirty = false;
+        }
+        prevCts?.Cancel();
+        WriteSnapshot(snapshot);
+    }
+
+    private void WriteSnapshot(Dictionary<string, CheckResult> snapshot) =>
         CacheStore.WriteJson(_checkFile, new CheckResultCache
         {
             Results = snapshot,
             UpdatedAtUtc = DateTimeOffset.UtcNow
         });
-    }
 
     public Dictionary<string, CheckResult> PruneResults(IEnumerable<string> validIds)
     {
