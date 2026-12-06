@@ -65,7 +65,7 @@ public sealed class UpdateDialog : Form
         string subText;
         if (_info.PreferredAsset is { } patch)
         {
-            var sizeMb = patch.SizeBytes > 0 ? $"{patch.SizeBytes / (1024.0 * 1024.0):0.1} MB" : "未知大小";
+            var sizeMb = patch.SizeBytes > 0 ? $"{patch.SizeBytes / (1024.0 * 1024.0):F1} MB" : "未知大小";
             subText = canWrite
                 ? $"增量小包：{patch.Name}（{sizeMb}）· 仅替换主程序，保留模型/台标/收藏与设置"
                 : $"增量小包：{patch.Name}（{sizeMb}）· 当前程序目录无写入权限，请点击「打开发布页」手动更新";
@@ -216,11 +216,11 @@ public sealed class UpdateDialog : Form
                 if (_progressBar.Style != ProgressBarStyle.Continuous)
                     _progressBar.Style = ProgressBarStyle.Continuous;
                 _progressBar.Value = pct;
-                _progressLabel.Text = $"正在下载：{gotMb:0.1} MB / {total / (1024.0 * 1024.0):0.1} MB ({pct}%)";
+                _progressLabel.Text = $"正在下载：{gotMb:F1} MB / {total / (1024.0 * 1024.0):F1} MB ({pct}%)";
             }
             else
             {
-                _progressLabel.Text = $"正在下载：{gotMb:0.1} MB…";
+                _progressLabel.Text = $"正在下载：{gotMb:F1} MB…";
             }
         });
 
