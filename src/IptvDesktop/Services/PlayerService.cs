@@ -108,7 +108,11 @@ public sealed class PlayerService : IDisposable
         ArgumentNullException.ThrowIfNull(options);
         options.Normalize();
         _subtitleOptions = options;
-        if (_player is not null && _audioOutput is { IsAttached: true })
+        if (_audioOutput is { IsAttached: true })
+        {
+            _audioOutput.SetAudioSyncOffsetMs(options.Audio.AudioSyncOffsetMs);
+        }
+        else if (_player is not null)
         {
             try { _player.SetAudioDelay(options.Audio.AudioSyncOffsetMs * 1000L); } catch { }
         }
@@ -136,8 +140,7 @@ public sealed class PlayerService : IDisposable
                 "--no-video-title-show",
                 $"--network-caching={NetworkCachingMs}",
                 $"--live-caching={NetworkCachingMs}",
-                "--http-reconnect",
-                "--clock-jitter=0"
+                "--http-reconnect"
             };
             if (Directory.Exists(pluginDir))
                 options.Add($"--plugin-path={pluginDir}");
@@ -204,6 +207,10 @@ public sealed class PlayerService : IDisposable
         {
             if (_isSwitching)
                 return;
+            if (_audioOutput is not { IsAttached: true } && _subtitleOptions.Audio.AudioSyncOffsetMs != 0)
+            {
+                try { player.SetAudioDelay(_subtitleOptions.Audio.AudioSyncOffsetMs * 1000L); } catch { }
+            }
             PlaybackStarted?.Invoke(this, EventArgs.Empty);
             UpdateTracker(t => t.OnPlaying(DateTime.UtcNow));
         };

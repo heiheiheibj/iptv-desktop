@@ -7,9 +7,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWindowsForms>true</UseWindowsForms>
     <LangVersion>12</LangVersion>
-    <Version>1.12.5</Version>
-    <FileVersion>1.12.5</FileVersion>
-    <AssemblyVersion>1.12.5</AssemblyVersion>
+    <Version>1.12.6</Version>
+    <FileVersion>1.12.6</FileVersion>
+    <AssemblyVersion>1.12.6</AssemblyVersion>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>true</SelfContained>
@@ -20,6 +20,10 @@
     <DebugType>embedded</DebugType>
     <ApplicationIcon>Resources\app.ico</ApplicationIcon>
   </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="IptvDesktop.Tests" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="LibVLCSharp" Version="3.10.2" />

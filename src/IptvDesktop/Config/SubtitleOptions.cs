@@ -181,6 +181,7 @@ public sealed class SubtitleOptions
         Audio.Channels = 2;
         Audio.TargetBufferMs = Math.Clamp(Audio.TargetBufferMs, 80, 300);
         Audio.MaxBufferMs = Math.Clamp(Audio.MaxBufferMs, Math.Max(Audio.TargetBufferMs + 200, 600), 2500);
+        Audio.AudioSyncOffsetMs = Math.Clamp(Audio.AudioSyncOffsetMs, -5000, 5000);
         Audio.DebugWavSeconds = Math.Clamp(Audio.DebugWavSeconds, 3, 60);
 
         Speech.Language = NormalizeLanguage(Speech.Language);
