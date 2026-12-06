@@ -419,6 +419,11 @@ public partial class MainForm : Form
         UpdateScheduledButtonText();
         _scheduleTimer.Start();
 
+        if (CacheStore.IsUsingFallbackTempDirectory)
+        {
+            SetStatus($"⚠ 主配置目录不可写，配置已暂存系统临时目录（清理后可能丢失）：{CacheStore.CacheDirectory}", AppStatusSeverity.Warning);
+        }
+
         BeginInvoke(() => _ = RunFirstLaunchOnboardingAsync());
         if (settings?.AutoCheckUpdates ?? true)
             BeginInvoke(() => _ = RunAutoUpdateCheckAsync());
@@ -1091,11 +1096,15 @@ public partial class MainForm : Form
 
     private void CreateScheduledRecording(Channel channel)
     {
-        using var dialog = new ScheduledRecordDialog(channel);
+        using var dialog = new ScheduledRecordDialog(channel, checkOverlap: _scheduledStore.FindOverlappingTask);
         if (dialog.ShowDialog(this) != DialogResult.OK || dialog.ResultTask is null)
             return;
 
-        _scheduledStore.AddOrUpdate(dialog.ResultTask);
+        if (!_scheduledStore.TryAddOrUpdate(dialog.ResultTask, out var conflict) && conflict is not null)
+        {
+            SetStatus($"预约失败：与已有任务 {conflict.Channel.Name}（{conflict.StartAtLocal:MM-dd HH:mm}）时间冲突", AppStatusSeverity.Warning);
+            return;
+        }
         UpdateScheduledButtonText();
         SetStatus($"已预约定时录制：{channel.Name} · {dialog.ResultTask.StartAtLocal:MM-dd HH:mm:ss}（{dialog.ResultTask.DurationMinutes} 分钟，{ScheduledRecordTask.FormatPostAction(dialog.ResultTask.PostAction)}）");
     }

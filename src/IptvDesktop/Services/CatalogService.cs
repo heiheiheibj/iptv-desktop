@@ -26,14 +26,7 @@ public sealed class CatalogService
 
     public static HttpClient CreateHttpClient()
     {
-        var handler = new SocketsHttpHandler
-        {
-            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
-            ConnectTimeout = TimeSpan.FromSeconds(10),
-            MaxConnectionsPerServer = 64,
-            AutomaticDecompression = DecompressionMethods.All,
-            AllowAutoRedirect = true
-        };
+        var handler = RemoteUriGuard.CreateGuardedHttpHandler(allowPrivateNetwork: true, allowLoopback: false);
         return new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
     }
 
@@ -147,8 +140,12 @@ public sealed class CatalogService
 
         try
         {
+            if (!RemoteUriGuard.TryValidateHttpUri(sourceUrl, out var validatedUri, out var guardError, allowPrivateNetwork: false)
+                || validatedUri is null)
+                throw new InvalidOperationException(guardError ?? "片源地址未通过安全校验");
+
             progress?.Report("正在拉取片源…");
-            using var request = new HttpRequestMessage(HttpMethod.Get, sourceUrl);
+            using var request = new HttpRequestMessage(HttpMethod.Get, validatedUri);
             request.Headers.TryAddWithoutValidation("User-Agent", "IptvDesktop/1.0 (+https://github.com/iptv-org/iptv)");
             using var response = await _httpClient.SendAsync(
                 request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
@@ -338,13 +335,19 @@ public sealed class CatalogService
             throw new ArgumentException("请填写有效的本地路径或 M3U 链接", nameof(sourcePathOrUrl));
 
         var trimmed = sourcePathOrUrl.Trim();
+        bool isRemoteSource = false;
         string text;
         if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) &&
             (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
         {
+            if (!RemoteUriGuard.TryValidateHttpUri(trimmed, out var validatedUri, out var guardError, allowPrivateNetwork: false)
+                || validatedUri is null)
+                throw new InvalidOperationException(guardError ?? "订阅链接未通过安全校验");
+
+            isRemoteSource = true;
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             cts.CancelAfter(TimeSpan.FromSeconds(15));
-            text = await _httpClient.GetStringAsync(uri, cts.Token).ConfigureAwait(false);
+            text = await _httpClient.GetStringAsync(validatedUri, cts.Token).ConfigureAwait(false);
         }
         else if (File.Exists(trimmed))
         {
@@ -368,6 +371,18 @@ public sealed class CatalogService
         {
             if (string.IsNullOrWhiteSpace(ch.Url) || !seenUrl.Add(ch.Url.Trim()))
                 continue;
+            // 若频道为 HTTP/HTTPS 链接，禁止包含回环/元数据地址；若来自远端订阅链接，则同样禁止内网 IP（本地 M3U 保留局域网 IPTV 代理支持）。
+            if (Uri.TryCreate(ch.Url.Trim(), UriKind.Absolute, out var chUri)
+                && (chUri.Scheme == Uri.UriSchemeHttp || chUri.Scheme == Uri.UriSchemeHttps)
+                && !RemoteUriGuard.TryValidateHttpUri(
+                    ch.Url,
+                    out _,
+                    out _,
+                    allowPrivateNetwork: !isRemoteSource,
+                    allowLoopback: false))
+            {
+                continue;
+            }
             ch.IsCustomImported = true;
             ch.SearchBlob = BuildSearchBlob(ch);
             merged.Add(ch);

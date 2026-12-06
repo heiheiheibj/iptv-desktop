@@ -18,6 +18,8 @@ public static class CacheStore
         Converters = { new JsonStringEnumConverter() }
     };
 
+    public static bool IsUsingFallbackTempDirectory { get; private set; }
+
     public static string CacheDirectory { get; } = ResolveCacheDirectory();
 
     private static string ResolveCacheDirectory()
@@ -27,13 +29,20 @@ public static class CacheStore
             "IptvDesktop",
             "v1");
         if (TryPrepare(primary))
+        {
+            IsUsingFallbackTempDirectory = false;
             return primary;
+        }
 
         var fallback = Path.Combine(Path.GetTempPath(), "IptvDesktop", "v1");
         if (TryPrepare(fallback))
+        {
+            IsUsingFallbackTempDirectory = true;
             return fallback;
+        }
 
-        // 仍失败时保留原路径，后续读写 catch 会安全吞掉异常。
+        IsUsingFallbackTempDirectory = false;
+        // 仍失败时保留原路径，后续读写 try/catch 会记录告警并安全降级。
         return primary;
     }
 
@@ -65,8 +74,9 @@ public static class CacheStore
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536);
             return JsonSerializer.Deserialize<T>(stream, ReadOptions);
         }
-        catch
+        catch (Exception ex)
         {
+            AppLog.Warn($"[CacheStore] 读取 JSON 失败 ({fileName}): {ex.Message}");
             return null;
         }
     }
@@ -74,7 +84,9 @@ public static class CacheStore
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, object> WriteLocks =
         new(StringComparer.OrdinalIgnoreCase);
 
-    public static void WriteJson<T>(string fileName, T value)
+    public static void WriteJson<T>(string fileName, T value) => TryWriteJson(fileName, value);
+
+    public static bool TryWriteJson<T>(string fileName, T value)
     {
         var path = PathFor(fileName);
         var gate = WriteLocks.GetOrAdd(fileName, _ => new object());
@@ -89,10 +101,13 @@ public static class CacheStore
                     JsonSerializer.Serialize(stream, value, WriteOptions);
                 }
                 File.Move(tmp, path, overwrite: true);
+                return true;
             }
-            catch
+            catch (Exception ex)
             {
+                AppLog.Warn($"[CacheStore] 写入 JSON 失败 ({fileName}): {ex.Message}");
                 try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                return false;
             }
         }
     }
@@ -104,8 +119,9 @@ public static class CacheStore
             var path = PathFor(fileName);
             return File.Exists(path) ? File.ReadAllText(path) : null;
         }
-        catch
+        catch (Exception ex)
         {
+            AppLog.Warn($"[CacheStore] 读取文本失败 ({fileName}): {ex.Message}");
             return null;
         }
     }
@@ -119,8 +135,9 @@ public static class CacheStore
             File.WriteAllText(tmp, content);
             File.Move(tmp, path, overwrite: true);
         }
-        catch
+        catch (Exception ex)
         {
+            AppLog.Warn($"[CacheStore] 写入文本失败 ({fileName}): {ex.Message}");
             try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
         }
     }

@@ -270,7 +270,10 @@ public sealed class SpeechRecognitionWorker : IDisposable
                     _lastPartialText = null;
                 }
 
-                AppLog.Info($"[Speech] {(chunk.IsPartial ? "Partial" : "Final")} Seq={chunk.UtteranceSeq} ChunkMs={chunk.DurationMs} RecognitionMs={sw.ElapsedMilliseconds} Text={text}");
+                if (AppLog.VerboseTranscriptLogging)
+                    AppLog.Info($"[Speech] {(chunk.IsPartial ? "Partial" : "Final")} Seq={chunk.UtteranceSeq} ChunkMs={chunk.DurationMs} RecognitionMs={sw.ElapsedMilliseconds} Text={text}");
+                else
+                    AppLog.Info($"[Speech] {(chunk.IsPartial ? "Partial" : "Final")} Seq={chunk.UtteranceSeq} ChunkMs={chunk.DurationMs} RecognitionMs={sw.ElapsedMilliseconds} Len={text.Length}");
                 UtteranceRecognized?.Invoke(new RecognizedUtterance(
                     text, chunk.GenerationId, chunk.DurationMs, sw.ElapsedMilliseconds,
                     chunk.IsPartial, chunk.UtteranceSeq));

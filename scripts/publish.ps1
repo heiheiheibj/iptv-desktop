@@ -40,17 +40,24 @@ foreach ($legacyDir in @((Join-Path $publishRoot 'app'), $liteOut, $subtitleOut)
     }
 }
 
-# 清理旧版 publish\app 与本次待重建目录
-foreach ($dir in @((Join-Path $publishRoot 'app'), $stage)) {
-    if (Test-Path $dir) { cmd /c rd /s /q $dir }
+# 发布前检查是否有正在运行的 IptvDesktop 进程，避免清理或 robocopy 被文件锁打断
+$runningIptv = Get-Process -Name 'IptvDesktop' -ErrorAction SilentlyContinue
+if ($runningIptv) {
+    $pids = ($runningIptv | ForEach-Object { $_.Id }) -join ', '
+    throw "检测到正在运行的 IptvDesktop.exe（PID: $pids），请先完全关闭播放器后再执行发布脚本。"
 }
-if ($Variant -in @('All', 'Lite') -and (Test-Path $liteOut)) { cmd /c rd /s /q $liteOut }
+
+# 清理旧版 publish\app 与本次待重建目录（路径统一加双引号，避免工作区含空格时 rd 误拆参）
+foreach ($dir in @((Join-Path $publishRoot 'app'), $stage)) {
+    if (Test-Path $dir) { & cmd.exe /c "rd /s /q `"$dir`"" }
+}
+if ($Variant -in @('All', 'Lite') -and (Test-Path $liteOut)) { & cmd.exe /c "rd /s /q `"$liteOut`"" }
 if ($Variant -in @('All', 'Subtitle')) {
     foreach ($dir in @($subtitleOut, $addonOut)) {
-        if (Test-Path $dir) { cmd /c rd /s /q $dir }
+        if (Test-Path $dir) { & cmd.exe /c "rd /s /q `"$dir`"" }
     }
 }
-if ($Variant -eq 'Full' -and (Test-Path $fullOut)) { cmd /c rd /s /q $fullOut }
+if ($Variant -eq 'Full' -and (Test-Path $fullOut)) { & cmd.exe /c "rd /s /q `"$fullOut`"" }
 
 Write-Host 'Publishing self-contained single-file app to stage...'
 & dotnet publish $project -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o $stage
@@ -59,7 +66,7 @@ if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed: $LASTEXITCODE" }
 # 剥离 stage 里的 Models/runtimes/Config，保证 stage 是纯粹基座
 foreach ($sub in @('Models', 'runtimes', 'Config')) {
     $p = Join-Path $stage $sub
-    if (Test-Path $p) { cmd /c rd /s /q $p }
+    if (Test-Path $p) { & cmd.exe /c "rd /s /q `"$p`"" }
 }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -73,14 +80,13 @@ if (Test-Path $themesSrc) {
 
 if ($Variant -ne 'Patch') {
     if (-not (Test-Path (Join-Path $vlc 'libvlc.dll'))) {
-        Write-Warning 'VLC runtime not found; embedded player will be unavailable.'
-    } else {
-        $vlcOut = Join-Path $stage 'vlc'
-        New-Item -ItemType Directory -Path $vlcOut -Force | Out-Null
-        Copy-Item (Join-Path $vlc 'libvlc.dll') $vlcOut -Force
-        Copy-Item (Join-Path $vlc 'libvlccore.dll') $vlcOut -Force
-        Copy-Item (Join-Path $vlc 'plugins') (Join-Path $vlcOut 'plugins') -Recurse -Force
+        throw "缺少关键运行库：$vlc\libvlc.dll（请先确认 vendor\vlc 或 vlc-3.0.24-win64.zip 完整），已中止构建以免产出无播放器残次包。"
     }
+    $vlcOut = Join-Path $stage 'vlc'
+    New-Item -ItemType Directory -Path $vlcOut -Force | Out-Null
+    Copy-Item (Join-Path $vlc 'libvlc.dll') $vlcOut -Force
+    Copy-Item (Join-Path $vlc 'libvlccore.dll') $vlcOut -Force
+    Copy-Item (Join-Path $vlc 'plugins') (Join-Path $vlcOut 'plugins') -Recurse -Force
 
     $m3uSrc = Join-Path $root 'data\index.m3u'
     if (Test-Path $m3uSrc) {
@@ -139,40 +145,40 @@ function Copy-SubtitleBundle {
     $modelsOut = Join-Path $TargetDir 'Models'
     New-Item -ItemType Directory -Force -Path $modelsOut | Out-Null
     $baseEn = Join-Path $root 'Models\ggml-base.en.bin'
-    if (Test-Path $baseEn) {
-        Copy-Item $baseEn (Join-Path $modelsOut 'ggml-base.en.bin') -Force
-        Write-Host "Bundled Models/ggml-base.en.bin -> $TargetDir"
-    } else {
-        Write-Warning 'Models/ggml-base.en.bin not found; English subtitle recognition will be unavailable.'
+    if (-not (Test-Path $baseEn)) {
+        throw "缺少英文语音模型：$baseEn，已中止构建以免产出无字幕能力残次包。"
     }
+    Copy-Item $baseEn (Join-Path $modelsOut 'ggml-base.en.bin') -Force
+    Write-Host "Bundled Models/ggml-base.en.bin -> $TargetDir"
 
     if ($IncludeMultilingual) {
         foreach ($extra in @('ggml-small.bin', 'ggml-small-cantonese.bin')) {
             $src = Join-Path $root "Models\$extra"
-            if (Test-Path $src) {
-                Copy-Item $src (Join-Path $modelsOut $extra) -Force
-                Write-Host "Bundled Models/$extra -> $TargetDir"
-            } else {
-                Write-Warning "Models/$extra not found; some languages may fall back."
+            if (-not (Test-Path $src)) {
+                throw "完整翻译版缺少多语种模型：$src，已中止构建。"
             }
+            Copy-Item $src (Join-Path $modelsOut $extra) -Force
+            Write-Host "Bundled Models/$extra -> $TargetDir"
         }
     }
 
     foreach ($runtime in @(
-        @{ Package = 'whisper.net.runtime'; RelTarget = 'runtimes\win-x64'; Label = 'Whisper CPU win-x64 DLLs' },
-        @{ Package = 'whisper.net.runtime.vulkan'; RelTarget = 'runtimes\vulkan\win-x64'; Label = 'Whisper Vulkan GPU win-x64 DLLs' }
+        @{ Package = 'whisper.net.runtime'; RelTarget = 'runtimes\win-x64'; Label = 'Whisper CPU win-x64 DLLs'; Required = $true },
+        @{ Package = 'whisper.net.runtime.vulkan'; RelTarget = 'runtimes\vulkan\win-x64'; Label = 'Whisper Vulkan GPU win-x64 DLLs'; Required = $false }
     )) {
         $pkgDir = Get-ChildItem (Join-Path $env:USERPROFILE ".nuget\packages\$($runtime.Package)") -Directory -ErrorAction SilentlyContinue |
             Sort-Object Name -Descending |
             Select-Object -First 1
-        if ($pkgDir) {
-            $srcDir = Join-Path $pkgDir.FullName 'build\win-x64'
-            if (Test-Path (Join-Path $srcDir 'whisper.dll')) {
-                $dstDir = Join-Path $TargetDir $runtime.RelTarget
-                New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
-                Copy-Item (Join-Path $srcDir '*.dll') $dstDir -Force
-                Write-Host "Bundled $($runtime.Label) -> $TargetDir"
-            }
+        $srcDir = if ($pkgDir) { Join-Path $pkgDir.FullName 'build\win-x64' } else { $null }
+        if ($srcDir -and (Test-Path (Join-Path $srcDir 'whisper.dll'))) {
+            $dstDir = Join-Path $TargetDir $runtime.RelTarget
+            New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+            Copy-Item (Join-Path $srcDir '*.dll') $dstDir -Force
+            Write-Host "Bundled $($runtime.Label) -> $TargetDir"
+        } elseif ($runtime.Required) {
+            throw "缺少关键原生运行库 $($runtime.Package)（whisper.dll），请先执行 dotnet restore。"
+        } else {
+            Write-Warning "可选 GPU 运行库 $($runtime.Package) 未找到，跳过 Vulkan 加速库打包。"
         }
     }
 }
@@ -225,7 +231,7 @@ $appVersion = ($csprojXml.Project.PropertyGroup | ForEach-Object { $_.Version } 
 if ([string]::IsNullOrWhiteSpace($appVersion)) { $appVersion = '1.0.0' }
 $patchZip = Join-Path $publishRoot "IptvDesktop-v$appVersion-Patch-win-x64.zip"
 $patchStage = Join-Path $publishRoot '_patch_stage'
-if (Test-Path $patchStage) { cmd /c rd /s /q $patchStage }
+if (Test-Path $patchStage) { & cmd.exe /c "rd /s /q `"$patchStage`"" }
 if (Test-Path $patchZip) { Remove-Item $patchZip -Force }
 New-Item -ItemType Directory -Force -Path $patchStage | Out-Null
 Copy-Item (Join-Path $stage 'IptvDesktop.exe') $patchStage -Force
@@ -242,7 +248,7 @@ foreach ($lightSub in @('themes', 'Resources')) {
     $false)
 $patchSizeMB = [math]::Round(((Get-Item $patchZip).Length) / 1MB, 1)
 Write-Host ("Created small patch package -> {0} ({1} MB)" -f $patchZip, $patchSizeMB)
-if (Test-Path $patchStage) { cmd /c rd /s /q $patchStage }
+if (Test-Path $patchStage) { & cmd.exe /c "rd /s /q `"$patchStage`"" }
 
-if (Test-Path $stage) { cmd /c rd /s /q $stage }
+if (Test-Path $stage) { & cmd.exe /c "rd /s /q `"$stage`"" }
 Write-Host 'Publish completed.'

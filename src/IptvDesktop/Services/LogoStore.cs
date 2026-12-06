@@ -212,7 +212,12 @@ public static class LogoStore
         }
     }
 
-    public static Image? Load(string url)
+    public static Image? Load(string url) => LoadCore(url, thumbnailMaxSize: null);
+
+    /// <summary>加载并缩放为轻量缩略图，仅解码与缩放一次以降低内存分配与 GC 压力。</summary>
+    public static Image? LoadThumbnail(string url, int maxSize = 64) => LoadCore(url, thumbnailMaxSize: maxSize);
+
+    private static Image? LoadCore(string url, int? thumbnailMaxSize)
     {
         var path = PathFor(url);
         var bytes = TryReadCached(path);
@@ -245,7 +250,9 @@ public static class LogoStore
                 // 旧版残留的大图懒清理：顺手重写成归一化小图。
                 RewriteShrunk(path, image);
             }
-            return new Bitmap(image);
+            return thumbnailMaxSize is { } maxSize
+                ? ResizeToThumbnail(image, maxSize)
+                : new Bitmap(image);
         }
         catch
         {
@@ -264,15 +271,6 @@ public static class LogoStore
         {
             return null;
         }
-    }
-
-    /// <summary>加载并缩放为轻量缩略图，大幅降低网格内存占用与 GDI 绘制开销。</summary>
-    public static Image? LoadThumbnail(string url, int maxSize = 64)
-    {
-        using var full = Load(url);
-        if (full is null)
-            return null;
-        return ResizeToThumbnail(full, maxSize);
     }
 
     public static void Save(string url, byte[] bytes)

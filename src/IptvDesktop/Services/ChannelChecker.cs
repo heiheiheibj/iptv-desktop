@@ -29,6 +29,9 @@ public sealed class ChannelChecker
     private bool _snapshotDirty;
     private CancellationTokenSource? _saveDebounceCts;
 
+    /// <summary>仅用于单元测试访问本地 <c>127.0.0.1</c> 测试服务器；生产环境默认关闭以防 SSRF。</summary>
+    internal bool AllowLoopback { get; init; }
+
     /// <param name="checkFile">结果缓存文件名（测试可注入隔离文件，默认 checks.json）。</param>
     public ChannelChecker(HttpClient httpClient, Func<bool>? isOnline = null, string? checkFile = null)
     {
@@ -290,26 +293,22 @@ public sealed class ChannelChecker
         return kept;
     }
 
-    private static bool IsRemoteHttpTarget(string? url)
-    {
-        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
-            return false;
-        if (uri.Scheme is not ("http" or "https"))
-            return false;
-        if (uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
-            return false;
-        if (IPAddress.TryParse(uri.Host, out var ip) && IPAddress.IsLoopback(ip))
-            return false;
-        return true;
-    }
+    private static bool IsRemoteHttpTarget(string? url, bool allowLoopback = false) =>
+        RemoteUriGuard.TryValidateHttpUri(url, out _, out _, allowPrivateNetwork: true, allowLoopback: allowLoopback);
 
     private async Task<CheckResult> CheckOneAsync(Channel channel, int timeoutMs, CancellationToken outerToken)
     {
         var result = new CheckResult { CheckedAtUtc = DateTimeOffset.UtcNow };
-        if (!Uri.TryCreate(channel.Url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
+        if (!RemoteUriGuard.TryValidateHttpUri(
+                channel.Url,
+                out var uri,
+                out var guardError,
+                allowPrivateNetwork: true,
+                allowLoopback: AllowLoopback)
+            || uri is null)
         {
             result.Status = CheckStatus.InvalidUrl;
-            result.Error = "仅支持 http/https 地址";
+            result.Error = guardError ?? "仅支持 http/https 地址";
             return result;
         }
 

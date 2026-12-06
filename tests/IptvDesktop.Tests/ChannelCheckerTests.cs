@@ -24,7 +24,7 @@ public class ChannelCheckerTests : IDisposable
     {
         using var server = new MiniServer();
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
-        var checker = new ChannelChecker(http, checkFile: _checkFile);
+        var checker = new ChannelChecker(http, checkFile: _checkFile) { AllowLoopback = true };
         var channel = new Channel
         {
             Id = "local",
@@ -57,7 +57,8 @@ public class ChannelCheckerTests : IDisposable
 
         using (var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) })
         {
-            await new ChannelChecker(http, checkFile: _checkFile).CheckAsync(new[] { channel }, 2, 3000);
+            await new ChannelChecker(http, checkFile: _checkFile) { AllowLoopback = true }
+                .CheckAsync(new[] { channel }, 2, 3000);
         }
 
         using var http2 = new HttpClient();
@@ -72,7 +73,7 @@ public class ChannelCheckerTests : IDisposable
     {
         using var server = new MiniServer();
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
-        var checker = new ChannelChecker(http, checkFile: _checkFile);
+        var checker = new ChannelChecker(http, checkFile: _checkFile) { AllowLoopback = true };
         var channel = new Channel
         {
             Id = Guid.NewGuid().ToString("N"),
@@ -97,7 +98,7 @@ public class ChannelCheckerTests : IDisposable
     {
         using var server = new MiniServer();
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
-        var checker = new ChannelChecker(http, checkFile: _checkFile);
+        var checker = new ChannelChecker(http, checkFile: _checkFile) { AllowLoopback = true };
         var channel = new Channel
         {
             Id = Guid.NewGuid().ToString("N"),
@@ -149,7 +150,7 @@ public class ChannelCheckerTests : IDisposable
     {
         using var server = new MiniServer();
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
-        var checker = new ChannelChecker(http, () => false, _checkFile);
+        var checker = new ChannelChecker(http, () => false, _checkFile) { AllowLoopback = true };
         var channel = new Channel
         {
             Id = "local_offline",
@@ -159,6 +160,35 @@ public class ChannelCheckerTests : IDisposable
         var results = await checker.CheckAsync(new[] { channel }, 2, 3000);
 
         Assert.Equal(CheckStatus.Online, results["local_offline"].Status);
+    }
+
+    [Theory]
+    [InlineData("http://127.0.0.1:8080/live.m3u8")]
+    [InlineData("http://localhost:8080/live.m3u8")]
+    [InlineData("http://169.254.169.254/latest/meta-data/")]
+    [InlineData("http://[::1]:8080/live.m3u8")]
+    [InlineData("http://0.0.0.0:8080/live.m3u8")]
+    public async Task CheckAsync_BlocksLoopbackAndLinkLocalSsrfTargetsByDefault(string url)
+    {
+        var handler = new CountingHandler();
+        using var http = new HttpClient(handler);
+        var checker = new ChannelChecker(http, checkFile: _checkFile);
+        var channel = new Channel { Id = "ssrf", Url = url };
+
+        var results = await checker.CheckAsync(new[] { channel }, 1, 1000);
+
+        Assert.Equal(CheckStatus.InvalidUrl, results["ssrf"].Status);
+        Assert.Equal(0, handler.Calls);
+    }
+
+    private sealed class CountingHandler : HttpMessageHandler
+    {
+        public int Calls { get; private set; }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Calls++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+        }
     }
 
     private sealed class MiniServer : IDisposable

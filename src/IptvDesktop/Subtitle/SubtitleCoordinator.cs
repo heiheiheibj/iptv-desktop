@@ -60,6 +60,7 @@ public sealed class SubtitleCoordinator : IDisposable
 
         var translationWorker = new TranslationWorker(_translator, () => CurrentGenerationId);
         translationWorker.SubtitleTranslated += OnSubtitleTranslated;
+        translationWorker.TranslationError += OnTranslationError;
         translationWorker.Start();
 
         var speechWorker = new SpeechRecognitionWorker(
@@ -222,6 +223,15 @@ public sealed class SubtitleCoordinator : IDisposable
         AppLog.Info($"[Subtitle] Displayed{(immediate ? " (Immediate)" : string.Empty)}");
     }
 
+    private void OnTranslationError(string message)
+    {
+        if (_disposed || !_enabled || _paused || string.IsNullOrWhiteSpace(message))
+            return;
+
+        _subtitleForm.ShowSubtitle($"[翻译提示] {message}", immediate: true);
+        StatusMessage?.Invoke(message);
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -235,10 +245,18 @@ public sealed class SubtitleCoordinator : IDisposable
         {
             try
             {
-                if (_subtitleForm.InvokeRequired)
-                    _subtitleForm.BeginInvoke(_subtitleForm.Dispose);
-                else
+                if (_subtitleForm.InvokeRequired && _subtitleForm.IsHandleCreated)
+                {
+                    _subtitleForm.BeginInvoke(new Action(() =>
+                    {
+                        if (!_subtitleForm.IsDisposed)
+                            _subtitleForm.Dispose();
+                    }));
+                }
+                else if (!_subtitleForm.InvokeRequired)
+                {
                     _subtitleForm.Dispose();
+                }
             }
             catch { }
         }

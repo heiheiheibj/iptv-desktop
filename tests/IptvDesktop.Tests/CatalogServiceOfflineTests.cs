@@ -79,6 +79,55 @@ public class CatalogServiceOfflineTests
         Assert.Equal(1, handler.Calls);
     }
 
+    [Theory]
+    [InlineData("http://127.0.0.1:8080/playlist.m3u")]
+    [InlineData("http://localhost:8080/playlist.m3u")]
+    [InlineData("http://192.168.1.10/playlist.m3u")]
+    [InlineData("http://169.254.169.254/latest/meta-data")]
+    [InlineData("http://[::1]:8080/playlist.m3u")]
+    public async Task MergeCustomM3uAsync_BlocksLoopbackPrivateAndMetadataUrls(string ssrfUrl)
+    {
+        var handler = new ThrowingHandler();
+        using var http = new HttpClient(handler);
+        var service = new CatalogService(http, () => true, () => null);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.MergeCustomM3uAsync(new Catalog(), ssrfUrl));
+        Assert.Equal(0, handler.Calls);
+    }
+
+    [Fact]
+    public async Task MergeCustomM3uAsync_RemotePlaylistSkipsInternalSsrfChannels()
+    {
+        const string m3u = """
+            #EXTM3U
+            #EXTINF:-1,BadLocal
+            http://127.0.0.1:11434/api/tags
+            #EXTINF:-1,BadLan
+            http://192.168.1.1/admin
+            #EXTINF:-1,GoodPublic
+            https://example.test/live.m3u8
+            """;
+        var handler = new StaticResponseHandler(m3u);
+        using var http = new HttpClient(handler);
+        var service = new CatalogService(http, () => true, () => null);
+
+        var (channels, added, _) = await service.MergeCustomM3uAsync(new Catalog(), "https://example.test/sub.m3u");
+
+        Assert.Equal(1, added);
+        Assert.Single(channels);
+        Assert.Equal("https://example.test/live.m3u8", channels[0].Url);
+    }
+
+    private sealed class StaticResponseHandler(string body) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(body)
+            });
+    }
+
     private sealed class ThrowingHandler : HttpMessageHandler
     {
         public int Calls { get; private set; }

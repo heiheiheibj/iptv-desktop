@@ -389,35 +389,61 @@ public class PlayerPanelTests
         Assert.False(IptvDesktop.Services.ScheduledRecordStore.TryValidateStartTime(now.AddSeconds(-1), now, out _));
         Assert.True(IptvDesktop.Services.ScheduledRecordStore.TryValidateStartTime(now.AddSeconds(1), now, out _));
 
-        var store = new IptvDesktop.Services.ScheduledRecordStore();
-        var laterTask = new IptvDesktop.Models.ScheduledRecordTask
+        var schedFile = $"test-sched-{Guid.NewGuid():N}.json";
+        var schedPath = IptvDesktop.Services.CacheStore.PathFor(schedFile);
+        try
         {
-            Id = "t2",
-            Channel = new IptvDesktop.Models.Channel { Id = "c2", Name = "Ch2", Url = "https://a/2.m3u8" },
-            StartAtLocal = now.AddMinutes(10),
-            DurationMinutes = 20,
-            PostAction = IptvDesktop.Models.ScheduledPostAction.CloseApp
-        };
-        var earlierTask = new IptvDesktop.Models.ScheduledRecordTask
+            var store = new IptvDesktop.Services.ScheduledRecordStore(schedFile);
+            var laterTask = new IptvDesktop.Models.ScheduledRecordTask
+            {
+                Id = "t2",
+                Channel = new IptvDesktop.Models.Channel { Id = "c2", Name = "Ch2", Url = "https://a/2.m3u8" },
+                StartAtLocal = now.AddMinutes(10),
+                DurationMinutes = 20,
+                PostAction = IptvDesktop.Models.ScheduledPostAction.CloseApp
+            };
+            var earlierTask = new IptvDesktop.Models.ScheduledRecordTask
+            {
+                Id = "t1",
+                Channel = new IptvDesktop.Models.Channel { Id = "c1", Name = "Ch1", Url = "https://a/1.m3u8" },
+                StartAtLocal = now.AddMinutes(2),
+                DurationMinutes = 8, // ends at +10, non-overlapping boundary with t2
+                PostAction = IptvDesktop.Models.ScheduledPostAction.ShutdownPc
+            };
+
+            Assert.True(store.TryAddOrUpdate(laterTask, out _));
+            Assert.True(store.TryAddOrUpdate(earlierTask, out _));
+            Assert.Equal(2, store.Count);
+
+            // Overlapping interval must be rejected with conflicting task reported
+            var conflicting = new IptvDesktop.Models.ScheduledRecordTask
+            {
+                Id = "t3",
+                Channel = new IptvDesktop.Models.Channel { Id = "c3", Name = "Ch3", Url = "https://a/3.m3u8" },
+                StartAtLocal = now.AddMinutes(15),
+                DurationMinutes = 10
+            };
+            Assert.False(store.TryAddOrUpdate(conflicting, out var conflict));
+            Assert.Equal("t2", conflict?.Id);
+            Assert.Equal(2, store.Count);
+
+            // Updating an existing task against itself should succeed
+            earlierTask.DurationMinutes = 7;
+            Assert.True(store.TryAddOrUpdate(earlierTask, out _));
+
+            Assert.Null(store.PopNextDue(now.AddMinutes(1)));
+            var due = store.PopNextDue(now.AddMinutes(3));
+            Assert.NotNull(due);
+            Assert.Equal("t1", due!.Id);
+            Assert.Equal(1, store.Count);
+
+            Assert.True(store.Remove("t2"));
+            Assert.Equal(0, store.Count);
+        }
+        finally
         {
-            Id = "t1",
-            Channel = new IptvDesktop.Models.Channel { Id = "c1", Name = "Ch1", Url = "https://a/1.m3u8" },
-            StartAtLocal = now.AddMinutes(2),
-            DurationMinutes = 15,
-            PostAction = IptvDesktop.Models.ScheduledPostAction.ShutdownPc
-        };
-
-        store.AddOrUpdate(laterTask);
-        store.AddOrUpdate(earlierTask);
-        Assert.Equal(2, store.Count);
-
-        Assert.Null(store.PopNextDue(now.AddMinutes(1)));
-        var due = store.PopNextDue(now.AddMinutes(3));
-        Assert.NotNull(due);
-        Assert.Equal("t1", due!.Id);
-        Assert.Equal(1, store.Count);
-
-        Assert.True(store.Remove("t2"));
-        Assert.Equal(0, store.Count);
+            if (File.Exists(schedPath))
+                File.Delete(schedPath);
+        }
     }
 }

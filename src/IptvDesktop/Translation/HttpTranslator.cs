@@ -82,6 +82,9 @@ public sealed class HttpTranslator : ITranslator, IDisposable
     private bool _loggedMissingConfig;
     private volatile bool _disposed;
 
+    public event Action<string>? TranslationFailed;
+    public string? LastErrorMessage { get; private set; }
+
     public HttpTranslator(
         SubtitleOptions.TranslationOptions options,
         HttpMessageHandler? handler = null,
@@ -165,11 +168,13 @@ public sealed class HttpTranslator : ITranslator, IDisposable
         var endpoint = ResolveChatCompletionsUrl(_options.Endpoint);
         if (string.IsNullOrEmpty(endpoint) || string.IsNullOrWhiteSpace(_options.Model))
         {
+            const string msg = "翻译未配置：请右键「字幕」→「字幕与翻译设置」填写 Endpoint 和模型名";
             if (!_loggedMissingConfig)
             {
                 _loggedMissingConfig = true;
                 AppLog.Warn("[Translate] HTTP 翻译未配置 Endpoint 或 Model，将跳过翻译输出");
             }
+            ReportFailure(msg);
             return string.Empty;
         }
 
@@ -211,7 +216,16 @@ public sealed class HttpTranslator : ITranslator, IDisposable
             if (!response.IsSuccessStatusCode)
             {
                 var errBody = await response.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
-                AppLog.Warn($"[Translate] HTTP {(int)response.StatusCode}: {Truncate(errBody, 200)}");
+                var status = (int)response.StatusCode;
+                AppLog.Warn($"[Translate] HTTP {status}: {Truncate(errBody, 200)}");
+                var userMsg = status switch
+                {
+                    401 or 403 => $"翻译鉴权失败（HTTP {status}）：请检查 API Key 是否正确",
+                    404 => $"翻译接口或模型不存在（HTTP 404）：请确认模型「{_options.Model.Trim()}」与 Endpoint 正确",
+                    >= 500 => $"翻译服务端异常（HTTP {status}）：请检查 Ollama 或翻译服务状态",
+                    _ => $"翻译请求失败（HTTP {status}）"
+                };
+                ReportFailure(userMsg);
                 return string.Empty;
             }
 
@@ -224,12 +238,15 @@ public sealed class HttpTranslator : ITranslator, IDisposable
             else
             {
                 var body = await response.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
-                translated = ExtractContent(body);
+                translated = ExtractContent(body, out var parseError);
+                if (parseError)
+                    ReportFailure("翻译响应解析失败：服务端返回非标准 OpenAI 格式");
             }
 
             if (string.IsNullOrWhiteSpace(translated))
                 return string.Empty;
 
+            LastErrorMessage = null;
             translated = translated.Trim();
             if (!isPartial)
             {
@@ -248,11 +265,19 @@ public sealed class HttpTranslator : ITranslator, IDisposable
         catch (OperationCanceledException)
         {
             AppLog.Warn($"[Translate] 请求超时（>{_options.TimeoutSeconds}s），已丢弃本句");
+            ReportFailure($"翻译请求超时（>{_options.TimeoutSeconds}s）：模型响应过慢或服务负载过高");
+            return string.Empty;
+        }
+        catch (HttpRequestException ex)
+        {
+            AppLog.Warn($"[Translate] 请求连接失败：{ex.Message}");
+            ReportFailure("无法连接翻译服务：请确认 Ollama 已启动或网络连接正常");
             return string.Empty;
         }
         catch (Exception ex)
         {
             AppLog.Warn($"[Translate] 请求失败（已忽略）：{ex.Message}");
+            ReportFailure($"翻译请求失败：{ex.Message}");
             return string.Empty;
         }
     }
@@ -366,8 +391,15 @@ public sealed class HttpTranslator : ITranslator, IDisposable
         return trimmed;
     }
 
-    private static string ExtractContent(string responseJson)
+    private void ReportFailure(string userMessage)
     {
+        LastErrorMessage = userMessage;
+        TranslationFailed?.Invoke(userMessage);
+    }
+
+    private static string ExtractContent(string responseJson, out bool parseError)
+    {
+        parseError = false;
         try
         {
             using var doc = JsonDocument.Parse(responseJson);
@@ -384,6 +416,7 @@ public sealed class HttpTranslator : ITranslator, IDisposable
         }
         catch (Exception ex)
         {
+            parseError = true;
             AppLog.Warn($"[Translate] JSON 解析失败：{ex.Message}");
         }
         return string.Empty;

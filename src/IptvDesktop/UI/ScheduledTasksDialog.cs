@@ -124,11 +124,20 @@ public sealed class ScheduledTasksDialog : Form
         if (SelectedTask is not { } task)
             return;
 
-        using var dlg = new ScheduledRecordDialog(task.Channel, task);
+        using var dlg = new ScheduledRecordDialog(task.Channel, task, _store.FindOverlappingTask);
         if (dlg.ShowDialog(this) != DialogResult.OK || dlg.ResultTask is null)
             return;
 
-        _store.AddOrUpdate(dlg.ResultTask);
+        if (!_store.TryAddOrUpdate(dlg.ResultTask, out var conflict) && conflict is not null)
+        {
+            MessageBox.Show(
+                this,
+                $"修改后的时间段与已有任务冲突：{conflict.Channel.Name}（{conflict.StartAtLocal:MM-dd HH:mm:ss}）。",
+                "定时任务冲突",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
         _onChanged();
         ReloadRows();
     }

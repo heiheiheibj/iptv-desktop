@@ -12,11 +12,15 @@ public static class AppLog
 {
     private const int MaxFiles = 5;
 
+    /// <summary>是否在日志中落盘完整语音识别原文和译文（默认 false，仅记录长度与耗时以保护隐私并控制日志体积）。</summary>
+    public static volatile bool VerboseTranscriptLogging;
+
     private readonly record struct LogEntry(string Dir, string DateKey, string Line, TaskCompletionSource? FlushTcs = null);
 
-    private static readonly Channel<LogEntry> Queue = System.Threading.Channels.Channel.CreateUnbounded<LogEntry>(
-        new UnboundedChannelOptions
+    private static readonly Channel<LogEntry> Queue = System.Threading.Channels.Channel.CreateBounded<LogEntry>(
+        new BoundedChannelOptions(8192)
         {
+            FullMode = BoundedChannelFullMode.DropOldest,
             SingleReader = true,
             SingleWriter = false,
             AllowSynchronousContinuations = false

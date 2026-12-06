@@ -1,4 +1,5 @@
 {
+  "SchemaVersion": 2,
   "Audio": {
     "SampleRate": 48000,
     "Channels": 2,

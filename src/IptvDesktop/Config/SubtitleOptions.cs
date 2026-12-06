@@ -4,6 +4,10 @@ namespace IptvDesktop.Config;
 
 public sealed class SubtitleOptions
 {
+    public const int CurrentSchemaVersion = 2;
+
+    /// <summary>配置架构版本号：缺省为 0（旧版缓存），加载迁移并 Normalize 后升级为 CurrentSchemaVersion。</summary>
+    public int SchemaVersion { get; set; }
     public AudioOptions Audio { get; set; } = new();
     public SpeechOptions Speech { get; set; } = new();
     public TranslationOptions Translation { get; set; } = new();
@@ -172,6 +176,8 @@ public sealed class SubtitleOptions
 
     public void Normalize()
     {
+        if (SchemaVersion <= 0)
+            SchemaVersion = CurrentSchemaVersion;
         Audio ??= new AudioOptions();
         Speech ??= new SpeechOptions();
         Translation ??= new TranslationOptions();
@@ -213,6 +219,44 @@ public sealed class SubtitleOptions
         Subtitle.MaxDisplayMs = Math.Clamp(Subtitle.MaxDisplayMs, Subtitle.MinDisplayMs, 15000);
         Subtitle.MaxLines = Math.Clamp(Subtitle.MaxLines, 1, 4);
     }
+
+    /// <summary>
+    /// 从旧版缓存迁移新增/调优默认项，同时完整保留用户已修改的 Endpoint、Model、语种、字号、音画偏移等配置。
+    /// </summary>
+    public static bool MigrateFromTemplate(SubtitleOptions cached, SubtitleOptions template)
+    {
+        ArgumentNullException.ThrowIfNull(cached);
+        ArgumentNullException.ThrowIfNull(template);
+
+        if (cached.SchemaVersion >= CurrentSchemaVersion)
+            return false;
+
+        int fromVersion = cached.SchemaVersion;
+        cached.Audio ??= new AudioOptions();
+        cached.Speech ??= new SpeechOptions();
+        cached.Translation ??= new TranslationOptions();
+        cached.Subtitle ??= new SubtitleDisplayOptions();
+
+        if (fromVersion < 2)
+        {
+            if (cached.Audio.TargetBufferMs < 150)
+                cached.Audio.TargetBufferMs = template.Audio.TargetBufferMs;
+            if (cached.Audio.MaxBufferMs <= 600)
+                cached.Audio.MaxBufferMs = template.Audio.MaxBufferMs;
+            if (string.IsNullOrWhiteSpace(cached.Speech.ModelPath))
+                cached.Speech.ModelPath = template.Speech.ModelPath;
+            if (string.IsNullOrWhiteSpace(cached.Speech.MultilingualModelPath))
+                cached.Speech.MultilingualModelPath = template.Speech.MultilingualModelPath;
+            if (string.IsNullOrWhiteSpace(cached.Speech.CantoneseModelPath))
+                cached.Speech.CantoneseModelPath = template.Speech.CantoneseModelPath;
+            if (string.IsNullOrWhiteSpace(cached.Translation.TargetLanguage))
+                cached.Translation.TargetLanguage = template.Translation.TargetLanguage;
+        }
+
+        cached.SchemaVersion = CurrentSchemaVersion;
+        cached.Normalize();
+        return true;
+    }
 }
 
 public static class SubtitleOptionsStore
@@ -220,51 +264,85 @@ public static class SubtitleOptionsStore
     private const string CacheFileName = "subtitle.json";
     private static readonly object Gate = new();
 
-    public static SubtitleOptions Load()
+    public static SubtitleOptions Load() => Load(CacheFileName);
+
+    internal static SubtitleOptions Load(string cacheFileName)
     {
         lock (Gate)
         {
-            var cached = CacheStore.ReadJson<SubtitleOptions>(CacheFileName);
+            var template = LoadTemplateOrDefaults();
+            var cached = CacheStore.ReadJson<SubtitleOptions>(cacheFileName);
             if (cached is not null)
             {
+                var storedKey = cached.Translation.ApiKey;
+                bool hadPlaintextKey = !string.IsNullOrWhiteSpace(storedKey) && !SecretProtector.IsProtected(storedKey);
+                cached.Translation.ApiKey = SecretProtector.Unprotect(storedKey);
+
+                int oldSchema = cached.SchemaVersion;
+                bool migrated = SubtitleOptions.MigrateFromTemplate(cached, template);
                 cached.Normalize();
+                if (migrated || hadPlaintextKey)
+                {
+                    if (migrated)
+                        AppLog.Info($"[Config] 字幕配置已从 SchemaVersion v{oldSchema} 迁移至 v{cached.SchemaVersion}（保留用户自定义项）");
+                    if (hadPlaintextKey)
+                        AppLog.Info("[Config] 已将本地字幕配置中的明文 API Key 自动迁移为 DPAPI 加密存储。");
+                    CacheStore.WriteJson(cacheFileName, CloneWithProtectedSecrets(cached));
+                }
                 return cached;
             }
 
-            var bundledPath = Path.Combine(AppContext.BaseDirectory, "Config", CacheFileName);
-            if (File.Exists(bundledPath))
-            {
-                try
-                {
-                    var json = File.ReadAllText(bundledPath);
-                    var fromTemplate = System.Text.Json.JsonSerializer.Deserialize<SubtitleOptions>(
-                        json,
-                        new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
-                    if (fromTemplate is not null)
-                    {
-                        fromTemplate.Normalize();
-                        return fromTemplate;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    AppLog.Warn($"读取默认字幕配置模板失败：{ex.Message}");
-                }
-            }
-
-            var defaults = new SubtitleOptions();
-            defaults.Normalize();
-            return defaults;
+            if (!string.IsNullOrWhiteSpace(template.Translation.ApiKey))
+                template.Translation.ApiKey = SecretProtector.Unprotect(template.Translation.ApiKey);
+            return template;
         }
     }
 
-    public static void Save(SubtitleOptions options)
+    private static SubtitleOptions LoadTemplateOrDefaults()
+    {
+        var bundledPath = Path.Combine(AppContext.BaseDirectory, "Config", CacheFileName);
+        if (File.Exists(bundledPath))
+        {
+            try
+            {
+                var json = File.ReadAllText(bundledPath);
+                var fromTemplate = System.Text.Json.JsonSerializer.Deserialize<SubtitleOptions>(
+                    json,
+                    new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                if (fromTemplate is not null)
+                {
+                    fromTemplate.Normalize();
+                    return fromTemplate;
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn($"读取默认字幕配置模板失败：{ex.Message}");
+            }
+        }
+
+        var defaults = new SubtitleOptions();
+        defaults.Normalize();
+        return defaults;
+    }
+
+    public static void Save(SubtitleOptions options) => Save(options, CacheFileName);
+
+    internal static void Save(SubtitleOptions options, string cacheFileName)
     {
         ArgumentNullException.ThrowIfNull(options);
         options.Normalize();
         lock (Gate)
         {
-            CacheStore.WriteJson(CacheFileName, options);
+            CacheStore.WriteJson(cacheFileName, CloneWithProtectedSecrets(options));
         }
+    }
+
+    private static SubtitleOptions CloneWithProtectedSecrets(SubtitleOptions source)
+    {
+        var json = System.Text.Json.JsonSerializer.Serialize(source);
+        var clone = System.Text.Json.JsonSerializer.Deserialize<SubtitleOptions>(json) ?? new SubtitleOptions();
+        clone.Translation.ApiKey = SecretProtector.Protect(source.Translation.ApiKey);
+        return clone;
     }
 }

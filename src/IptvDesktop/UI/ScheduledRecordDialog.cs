@@ -8,16 +8,21 @@ public sealed class ScheduledRecordDialog : Form
 {
     private readonly Channel _channel;
     private readonly string _taskId;
+    private readonly Func<ScheduledRecordTask, ScheduledRecordTask?>? _checkOverlap;
     private readonly DateTimePicker _startPicker;
     private readonly NumericUpDown _durationMinutes;
     private readonly ComboBox _postActionCombo;
 
     public ScheduledRecordTask? ResultTask { get; private set; }
 
-    public ScheduledRecordDialog(Channel channel, ScheduledRecordTask? existing = null)
+    public ScheduledRecordDialog(
+        Channel channel,
+        ScheduledRecordTask? existing = null,
+        Func<ScheduledRecordTask, ScheduledRecordTask?>? checkOverlap = null)
     {
         _channel = channel ?? throw new ArgumentNullException(nameof(channel));
         _taskId = existing?.Id ?? Guid.NewGuid().ToString("N");
+        _checkOverlap = checkOverlap;
 
         Text = existing is null ? "新增定时录制" : "修改定时录制";
         StartPosition = FormStartPosition.CenterParent;
@@ -172,7 +177,7 @@ public sealed class ScheduledRecordDialog : Form
             return;
         }
 
-        ResultTask = new ScheduledRecordTask
+        var candidate = new ScheduledRecordTask
         {
             Id = _taskId,
             Channel = _channel,
@@ -180,6 +185,20 @@ public sealed class ScheduledRecordDialog : Form
             DurationMinutes = (int)_durationMinutes.Value,
             PostAction = (ScheduledPostAction)Math.Clamp(_postActionCombo.SelectedIndex, 0, 2)
         };
+
+        if (_checkOverlap?.Invoke(candidate) is { } conflict)
+        {
+            var conflictEnd = conflict.StartAtLocal.AddMinutes(conflict.DurationMinutes);
+            MessageBox.Show(
+                this,
+                $"该时段与已有定时任务重叠：\n{conflict.Channel.Name}（{conflict.StartAtLocal:MM-dd HH:mm:ss} ~ {conflictEnd:HH:mm:ss}，共 {conflict.DurationMinutes} 分钟）。\n\n请调整开始时间或录制时长后再保存。",
+                "定时任务冲突",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
+
+        ResultTask = candidate;
         DialogResult = DialogResult.OK;
         Close();
     }

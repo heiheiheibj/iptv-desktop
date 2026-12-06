@@ -32,13 +32,18 @@ public sealed class TranslationWorker : IDisposable
     private volatile bool _paused;
     private volatile bool _disposed;
     private long _overwrittenCount;
+    private string? _lastErrorText;
+    private long _lastErrorTick;
+    private const long ErrorNotifyCooldownMs = 12_000;
 
     public event Action<TranslatedSubtitle>? SubtitleTranslated;
+    public event Action<string>? TranslationError;
 
     public TranslationWorker(ITranslator translator, Func<long> getGenerationId)
     {
         _translator = translator ?? throw new ArgumentNullException(nameof(translator));
         _getGenerationId = getGenerationId ?? throw new ArgumentNullException(nameof(getGenerationId));
+        _translator.TranslationFailed += OnTranslatorFailed;
     }
 
     public long OverwrittenCount => Interlocked.Read(ref _overwrittenCount);
@@ -157,7 +162,17 @@ public sealed class TranslationWorker : IDisposable
                     if (string.IsNullOrWhiteSpace(chinese) || _paused)
                         continue;
 
-                    AppLog.Info($"[Translate] {(item.IsPartial ? "Partial" : "Final")} Seq={item.UtteranceSeq} RequestMs={sw.ElapsedMilliseconds} Chinese={chinese}");
+                    lock (_slotGate)
+                    {
+                        _lastErrorText = null;
+                        _lastErrorTick = 0;
+                    }
+
+                    if (AppLog.VerboseTranscriptLogging)
+                        AppLog.Info($"[Translate] {(item.IsPartial ? "Partial" : "Final")} Seq={item.UtteranceSeq} RequestMs={sw.ElapsedMilliseconds} Chinese={chinese}");
+                    else
+                        AppLog.Info($"[Translate] {(item.IsPartial ? "Partial" : "Final")} Seq={item.UtteranceSeq} RequestMs={sw.ElapsedMilliseconds} Len={chinese.Length}");
+
                     SubtitleTranslated?.Invoke(new TranslatedSubtitle(
                         chinese.Trim(), item.GenerationId, sw.ElapsedMilliseconds,
                         item.IsPartial, IsStreamingChunk: false, item.UtteranceSeq, item.EnglishText));
@@ -185,11 +200,33 @@ public sealed class TranslationWorker : IDisposable
         }
     }
 
+    private void OnTranslatorFailed(string message)
+    {
+        if (_disposed || _paused || string.IsNullOrWhiteSpace(message))
+            return;
+
+        long now = Environment.TickCount64;
+        lock (_slotGate)
+        {
+            if (string.Equals(_lastErrorText, message, StringComparison.Ordinal) &&
+                _lastErrorTick != 0 &&
+                now - _lastErrorTick < ErrorNotifyCooldownMs)
+            {
+                return;
+            }
+            _lastErrorText = message;
+            _lastErrorTick = now;
+        }
+
+        TranslationError?.Invoke(message);
+    }
+
     public void Dispose()
     {
         if (_disposed)
             return;
         _disposed = true;
+        _translator.TranslationFailed -= OnTranslatorFailed;
 
         CancelAndReset();
         var cts = _workerCts;

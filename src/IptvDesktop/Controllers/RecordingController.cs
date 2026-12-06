@@ -113,7 +113,10 @@ internal sealed class RecordingController : IDisposable
             return false;
 
         if (_service.IsRecording)
+        {
+            AppLog.Warn($"[Recording] 定时录制到点触发，自动停止上一录制会话并切换至：{channel.Name}");
             Stop(silentIfIdle: true);
+        }
 
         var clamped = Math.Clamp(durationMinutes, 1, 600);
         _timedStopDuration = TimeSpan.FromMinutes(clamped);

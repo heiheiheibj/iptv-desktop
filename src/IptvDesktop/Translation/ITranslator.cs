@@ -2,6 +2,12 @@ namespace IptvDesktop.Translation;
 
 public interface ITranslator
 {
+    event Action<string>? TranslationFailed
+    {
+        add { }
+        remove { }
+    }
+
     Task<string> TranslateAsync(
         string englishText,
         CancellationToken cancellationToken);

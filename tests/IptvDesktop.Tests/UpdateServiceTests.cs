@@ -49,7 +49,7 @@ public class UpdateServiceTests
             {
               "name": "IptvDesktop-v1.12.7-Patch-win-x64.zip",
               "size": 52428800,
-              "digest": "sha256:ABCDEF0123456789",
+              "digest": "sha256:ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
               "browser_download_url": "https://example.com/patch.zip"
             }
           ]
@@ -62,7 +62,7 @@ public class UpdateServiceTests
         Assert.NotNull(fullResult.PreferredAsset);
         Assert.Equal("IptvDesktop-v1.12.7-Patch-win-x64.zip", fullResult.PreferredAsset!.Name);
         Assert.True(fullResult.PreferredAsset.IsPatchPackage);
-        Assert.Equal("abcdef0123456789", fullResult.PreferredAsset.Sha256Hex);
+        Assert.Equal("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789", fullResult.PreferredAsset.Sha256Hex);
         Assert.Equal("https://example.com/full.zip", fullResult.FullFallbackAsset?.DownloadUrl);
 
         var liteResult = UpdateService.ParseReleaseJson(json, new Version(1, 12, 6), isFullEdition: false);
@@ -89,7 +89,7 @@ public class UpdateServiceTests
     }
 
     [Fact]
-    public async Task CheckForUpdatesAsync_FallsBackToWebRedirectAndHeadProbe_WhenApiRateLimited()
+    public async Task CheckForUpdatesAsync_FallsBackToWebRedirect_AndDisablesUnverifiedAutoPatchWhenApiRateLimited()
     {
         var handler = new StubHttpHandler(req =>
         {
@@ -106,15 +106,6 @@ public class UpdateServiceTests
                 };
                 return resp;
             }
-            if (req.Method == HttpMethod.Head && url.EndsWith("/IptvDesktop-v1.12.7-Patch-win-x64.zip", StringComparison.Ordinal))
-            {
-                var resp = new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new ByteArrayContent(Array.Empty<byte>())
-                };
-                resp.Content.Headers.ContentLength = 54_321_000;
-                return resp;
-            }
             return new HttpResponseMessage(HttpStatusCode.NotFound);
         });
 
@@ -126,9 +117,10 @@ public class UpdateServiceTests
 
         Assert.True(result.HasUpdate);
         Assert.Equal("1.12.7", result.LatestVersionText);
-        Assert.NotNull(result.PreferredAsset);
-        Assert.Equal("IptvDesktop-v1.12.7-Patch-win-x64.zip", result.PreferredAsset!.Name);
-        Assert.Equal(54_321_000, result.PreferredAsset.SizeBytes);
+        // 降级路径拿不到 SHA-256 摘要，必须禁用自动下载/执行。
+        Assert.Null(result.PreferredAsset);
+        Assert.Null(result.FullFallbackAsset);
+        Assert.Contains("打开发布页", result.ReleaseNotes);
     }
 
     [Fact]
@@ -178,6 +170,16 @@ public class UpdateServiceTests
             var badAsset = asset with { Sha256Hex = new string('0', 64) };
             await Assert.ThrowsAsync<InvalidDataException>(() =>
                 UpdateService.DownloadAndPreparePatchAsync(badAsset, null, client));
+
+            // Missing digest must fail before downloading/extracting
+            var unsignedAsset = asset with { Sha256Hex = null };
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                UpdateService.DownloadAndPreparePatchAsync(unsignedAsset, null, client));
+
+            // Non-HTTPS download URL must be rejected
+            var httpAsset = asset with { DownloadUrl = "http://example.com/patch.zip" };
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                UpdateService.DownloadAndPreparePatchAsync(httpAsset, null, client));
         }
         finally
         {

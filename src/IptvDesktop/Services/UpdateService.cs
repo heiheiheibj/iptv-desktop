@@ -157,11 +157,19 @@ public static class UpdateService
     }
 
     private static UpdateAssetInfo? SelectPreferredPatchAsset(List<UpdateAssetInfo> assets) =>
-        assets.FirstOrDefault(a => a.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
+        assets.FirstOrDefault(a => HasValidSha256(a) &&
+                                   a.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
                                    a.Name.Contains("patch", StringComparison.OrdinalIgnoreCase))
-        ?? assets.FirstOrDefault(a => a.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
+        ?? assets.FirstOrDefault(a => HasValidSha256(a) &&
+                                      a.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
                                       a.Name.Contains("-app-", StringComparison.OrdinalIgnoreCase))
-        ?? assets.FirstOrDefault(a => string.Equals(a.Name, "IptvDesktop.exe", StringComparison.OrdinalIgnoreCase));
+        ?? assets.FirstOrDefault(a => HasValidSha256(a) &&
+                                      string.Equals(a.Name, "IptvDesktop.exe", StringComparison.OrdinalIgnoreCase));
+
+    private static bool HasValidSha256(UpdateAssetInfo asset) =>
+        !string.IsNullOrWhiteSpace(asset.Sha256Hex)
+        && asset.Sha256Hex.Length == 64
+        && IsHexString(asset.Sha256Hex);
 
     private static UpdateAssetInfo? SelectFallbackFullAsset(List<UpdateAssetInfo> assets, bool isFullEdition)
     {
@@ -288,37 +296,16 @@ public static class UpdateService
         }
 
         bool hasUpdate = latestVersion > currentVersion;
-        UpdateAssetInfo? patchAsset = null;
-        if (hasUpdate)
-        {
-            var normalizedTag = tag.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? tag : $"v{tag}";
-            var patchName = $"IptvDesktop-{normalizedTag}-Patch-win-x64.zip";
-            var probeUrl = $"https://github.com/{RepoOwner}/{RepoName}/releases/download/{Uri.EscapeDataString(tag)}/{patchName}";
-            using var headReq = new HttpRequestMessage(HttpMethod.Head, probeUrl);
-            headReq.Headers.UserAgent.ParseAdd($"IptvDesktop/{FormatVersion(currentVersion)}");
-            try
-            {
-                using var headResp = await client.SendAsync(headReq, cancellationToken).ConfigureAwait(false);
-                if (headResp.IsSuccessStatusCode)
-                {
-                    long len = headResp.Content.Headers.ContentLength ?? 0;
-                    patchAsset = new UpdateAssetInfo(patchName, probeUrl, len, null, IsPatchPackage: true);
-                }
-            }
-            catch
-            {
-                // Patch 包不存在或探测失败时，界面仍可引导用户前往发布页下载。
-            }
-        }
-
+        // 安全边界：网页重定向降级路径无法取得 GitHub API 返回的资产 SHA-256 摘要，
+        // 为避免在无完整性校验时静默下载并执行本地提权/替换脚本，降级路径一律禁用自动更新，仅引导用户前往发布页手动下载。
         return new UpdateCheckResult(
             currentVersion,
             latestVersion,
             tag,
             finalUri,
-            "已从 GitHub 发布页检测到新版本，详情可点击「打开发布页」查看。",
-            patchAsset,
-            null,
+            "已从 GitHub 发布页检测到新版本；由于当前未能获取加密校验摘要（如 API 限流），已禁用自动安装，请点击「打开发布页」手动下载验证。",
+            PreferredAsset: null,
+            FullFallbackAsset: null,
             hasUpdate);
     }
 
@@ -347,19 +334,27 @@ public static class UpdateService
         ArgumentNullException.ThrowIfNull(asset);
         if (!asset.IsPatchPackage)
             throw new InvalidOperationException("所选更新文件不是增量小包，请前往发布页下载完整包。");
+        if (string.IsNullOrWhiteSpace(asset.Sha256Hex) || asset.Sha256Hex.Length != 64 || !IsHexString(asset.Sha256Hex))
+            throw new InvalidOperationException("更新包缺少有效的 SHA-256 校验摘要，已拒绝自动安装；请前往发布页手动下载。");
+        if (!Uri.TryCreate(asset.DownloadUrl, UriKind.Absolute, out var downloadUri)
+            || !string.Equals(downloadUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("更新包下载地址不是有效的 HTTPS 链接，已拒绝自动下载。");
 
         var rootDir = Path.Combine(Path.GetTempPath(), "IptvDesktopUpdate", Guid.NewGuid().ToString("N"));
         var extractedDir = Path.Combine(rootDir, "extracted");
         Directory.CreateDirectory(rootDir);
         Directory.CreateDirectory(extractedDir);
 
-        var downloadPath = Path.Combine(rootDir, asset.Name);
+        var safeFileName = Path.GetFileName(asset.Name);
+        if (string.IsNullOrWhiteSpace(safeFileName))
+            safeFileName = "patch.zip";
+        var downloadPath = Path.Combine(rootDir, safeFileName);
         using var ownedClient = httpClient is null ? CreateDownloadHttpClient() : null;
         var client = httpClient ?? ownedClient!;
 
         try
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, asset.DownloadUrl);
+            using var req = new HttpRequestMessage(HttpMethod.Get, downloadUri);
             req.Headers.UserAgent.ParseAdd($"IptvDesktop/{FormatVersion(GetCurrentVersion())}");
 
             using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
@@ -380,16 +375,15 @@ public static class UpdateService
                 }
             }
 
-            if (!string.IsNullOrWhiteSpace(asset.Sha256Hex))
+            await using (var checkStream = File.OpenRead(downloadPath))
             {
-                await using var checkStream = File.OpenRead(downloadPath);
                 var hash = await SHA256.HashDataAsync(checkStream, cancellationToken).ConfigureAwait(false);
                 var actualHex = Convert.ToHexString(hash).ToLowerInvariant();
                 if (!string.Equals(actualHex, asset.Sha256Hex, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException($"更新包 SHA-256 校验失败（期望 {asset.Sha256Hex}，实际 {actualHex}）。");
             }
 
-            if (asset.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            if (safeFileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
             {
                 ZipFile.ExtractToDirectory(downloadPath, extractedDir, overwriteFiles: true);
                 try { File.Delete(downloadPath); } catch { }
@@ -477,11 +471,26 @@ public static class UpdateService
     public static void OpenReleasePage(string? url)
     {
         var target = string.IsNullOrWhiteSpace(url) ? ReleasesPageUrl : url;
+        if (!Uri.TryCreate(target, UriKind.Absolute, out var uri)
+            || (uri.Scheme is not ("https" or "http")))
+        {
+            target = ReleasesPageUrl;
+        }
         Process.Start(new ProcessStartInfo
         {
             FileName = target,
             UseShellExecute = true
         });
+    }
+
+    private static bool IsHexString(string text)
+    {
+        foreach (var ch in text)
+        {
+            if (!Uri.IsHexDigit(ch))
+                return false;
+        }
+        return text.Length > 0;
     }
 
     private static HttpClient CreateMetadataHttpClient() => new() { Timeout = TimeSpan.FromSeconds(8) };
