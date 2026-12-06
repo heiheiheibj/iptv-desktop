@@ -17,8 +17,8 @@ _*.log
 _*.bin
 OllamaSetup.exe
 
-# LiveCaption 大体积生成物（由 scripts/build-*.ps1 重新下载/构建）
-Models/
+# LiveCaption 大体积生成物（由 scripts/build-*.ps1 重新下载/构建；仅仓库根目录）
+/Models/
 Native/
 *.zip
 iptv.7z

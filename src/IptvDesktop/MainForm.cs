@@ -163,7 +163,20 @@ public partial class MainForm : Form
         _playerPanel.SizeChanged += (_, _) => _recordingController.RefreshOverlayPosition();
         LocationChanged += (_, _) => _recordingController.RefreshOverlayPosition();
         _captionController.SubtitleCommitted += text => _recordingController.AppendSubtitle(text);
-        _recordingController.DirectoryChanged += dir => AppSettingsStore.Update(s => s.RecordingDirectory = dir);
+        _recordingController.DirectoryChanged += dir => AppSettingsStore.Update(s =>
+        {
+            s.RecordingDirectoryHistory ??= new List<string>();
+            if (!string.IsNullOrWhiteSpace(s.RecordingDirectory) &&
+                !s.RecordingDirectoryHistory.Any(x => string.Equals(x, s.RecordingDirectory, StringComparison.OrdinalIgnoreCase)))
+            {
+                s.RecordingDirectoryHistory.Add(s.RecordingDirectory);
+            }
+            s.RecordingDirectory = dir;
+            if (string.IsNullOrWhiteSpace(dir))
+                return;
+            if (!s.RecordingDirectoryHistory.Any(x => string.Equals(x, dir, StringComparison.OrdinalIgnoreCase)))
+                s.RecordingDirectoryHistory.Add(dir);
+        });
         _playerPanel.NetworkCachingChanged += (_, ms) =>
         {
             if (_player is not null)
@@ -419,6 +432,8 @@ public partial class MainForm : Form
         UpdateScheduledButtonText();
         _scheduleTimer.Start();
 
+        BeginInvoke(PromptRecoverableRecordings);
+
         if (CacheStore.IsUsingFallbackTempDirectory)
         {
             SetStatus($"⚠ 主配置目录不可写，配置已暂存系统临时目录（清理后可能丢失）：{CacheStore.CacheDirectory}", AppStatusSeverity.Warning);
@@ -427,6 +442,174 @@ public partial class MainForm : Form
         BeginInvoke(() => _ = RunFirstLaunchOnboardingAsync());
         if (settings?.AutoCheckUpdates ?? true)
             BeginInvoke(() => _ = RunAutoUpdateCheckAsync());
+    }
+
+    private void PromptRecoverableRecordings()
+    {
+        if (IsDisposed)
+            return;
+        IReadOnlyList<RecordingSessionState> sessions;
+        try
+        {
+            sessions = _recordingController.GetRecoverableSessions();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"[Record] 扫描中断录像失败：{ex.Message}");
+            return;
+        }
+        foreach (var session in sessions)
+        {
+            if (IsDisposed)
+                return;
+            ShowRecordingRecoveryPrompt(session);
+        }
+    }
+
+    private void ShowRecordingRecoveryPrompt(RecordingSessionState session)
+    {
+        var minutes = session.Segments.Sum(s => Math.Max(0, s.VideoDurationMs)) / 60000.0;
+        var canResume = !string.IsNullOrWhiteSpace(session.Channel.Url) &&
+                        session.Status == RecordingSessionStatus.Interrupted &&
+                        !_recordingController.IsRecording;
+
+        using var dialog = new Form
+        {
+            Text = "恢复中断的录像",
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            StartPosition = FormStartPosition.CenterParent,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            ShowInTaskbar = false,
+            ClientSize = new Size(460, 236),
+            BackColor = Theme.Surface,
+            ForeColor = Theme.Text
+        };
+        dialog.Controls.Add(new Label
+        {
+            Location = new Point(20, 14),
+            Size = new Size(420, 32),
+            Text = $"检测到上次录像未完成：{session.Channel.Name}（已录 {minutes:F1} 分钟）",
+            BackColor = Theme.Surface,
+            ForeColor = Theme.Text
+        });
+        var countdownLabel = new Label
+        {
+            Location = new Point(20, 48),
+            Size = new Size(420, 20),
+            Text = canResume ? "60 秒后自动续录…" : "请手动选择处理方式",
+            BackColor = Theme.Surface,
+            ForeColor = Theme.TextSecondary
+        };
+        dialog.Controls.Add(countdownLabel);
+
+        var postActionText = session.OriginalPostAction switch
+        {
+            ScheduledPostAction.CloseApp => "关闭软件",
+            ScheduledPostAction.ShutdownPc => "关闭电脑",
+            _ => string.Empty
+        };
+        CheckBox? postActionCheck = null;
+        if (!string.IsNullOrEmpty(postActionText))
+        {
+            postActionCheck = new CheckBox
+            {
+                Location = new Point(20, 76),
+                Size = new Size(420, 24),
+                Text = $"续录完成后仍执行原定时动作「{postActionText}」",
+                Checked = false,
+                BackColor = Theme.Surface,
+                ForeColor = Theme.Text
+            };
+            dialog.Controls.Add(postActionCheck);
+        }
+
+        var y = 118;
+        using var countdownTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+        void AddButton(string text, Point location, Func<bool> onClick)
+        {
+            var button = new Button
+            {
+                Text = text, Location = location, Size = new Size(130, 36),
+                BackColor = Theme.SurfaceMuted, ForeColor = Theme.Text, FlatStyle = FlatStyle.Flat
+            };
+            button.Click += (_, _) =>
+            {
+                countdownTimer.Stop();
+                if (!onClick())
+                    return; // 续录失败时保持弹窗打开，让用户可改选
+                dialog.DialogResult = DialogResult.OK;
+                dialog.Close();
+            };
+            dialog.Controls.Add(button);
+        }
+
+        Func<bool> resume = () =>
+        {
+            var checkedPost = postActionCheck?.Checked ?? false;
+            return _recordingController.ResumeSession(
+                session.SessionId,
+                checkedPost,
+                checkedPost ? () => ExecuteScheduledPostAction(session.OriginalPostAction) : null);
+        };
+
+        if (canResume)
+            AddButton("续录", new Point(20, y), resume);
+        AddButton("保存已录片段", new Point(canResume ? 165 : 20, y), () =>
+        {
+            var result = _recordingController.SaveRecoveredSession(session.SessionId);
+            if (result is null)
+            {
+                SetStatus("保存中断录像失败，已保留会话，可改选续录或丢弃", AppStatusSeverity.Warning, false);
+                return false;
+            }
+            return true;
+        });
+        AddButton("丢弃", new Point(canResume ? 310 : 165, y), () =>
+        {
+            _recordingController.DiscardRecoveredSession(session.SessionId);
+            SetStatus("已丢弃中断的录像会话", AppStatusSeverity.Normal, false);
+            return true;
+        });
+
+        if (canResume)
+        {
+            var secondsLeft = 60;
+            countdownTimer.Tick += (_, _) =>
+            {
+                if (dialog.IsDisposed || !dialog.Visible)
+                {
+                    countdownTimer.Stop();
+                    return;
+                }
+                secondsLeft--;
+                if (secondsLeft > 0)
+                {
+                    countdownLabel.Text = $"{secondsLeft} 秒后自动续录…";
+                    return;
+                }
+                countdownTimer.Stop();
+                // 超时视为用户勾选原定时动作（若存在）；失败时恢复用户原选择
+                var wasChecked = postActionCheck?.Checked ?? false;
+                if (postActionCheck is not null)
+                    postActionCheck.Checked = true;
+                if (resume())
+                {
+                    dialog.DialogResult = DialogResult.OK;
+                    dialog.Close();
+                }
+                else
+                {
+                    if (postActionCheck is not null)
+                        postActionCheck.Checked = wasChecked;
+                    countdownLabel.Text = "自动续录失败，请手动选择";
+                }
+            };
+            countdownTimer.Start();
+        }
+
+        dialog.ShowDialog(this);
+        countdownTimer.Stop();
     }
 
     private async Task RunFirstLaunchOnboardingAsync()
@@ -1159,7 +1342,9 @@ public partial class MainForm : Form
                     task.Channel,
                     _player?.NetworkCachingMs ?? PlayerService.DefaultNetworkCachingMs,
                     task.DurationMinutes,
-                    () => ExecuteScheduledPostAction(task.PostAction));
+                    () => ExecuteScheduledPostAction(task.PostAction),
+                    task.PostAction,
+                    task.Id);
             }
         }
         finally

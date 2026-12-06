@@ -17,6 +17,8 @@ public sealed class AppSettings
     public int NetworkCachingMs { get; set; } = 3000;
     /// <summary>自定义录像保存目录；为空时默认保存到「系统视频\IPTV录像」。</summary>
     public string RecordingDirectory { get; set; } = string.Empty;
+    /// <summary>曾经使用过的录像目录，切换目录后仍能扫描到旧目录下的中断会话。</summary>
+    public List<string> RecordingDirectoryHistory { get; set; } = new();
     /// <summary>录像结束后是否尝试使用本机 FFmpeg 无损转存为 MP4。</summary>
     public bool RecordConvertToMp4 { get; set; }
     /// <summary>上次播放的频道 Key（用于启动自动续播）。</summary>

@@ -23,8 +23,14 @@ internal sealed class RecordingController : IDisposable
     private bool _convertToMp4;
     private TimeSpan? _timedStopDuration;
     private Action? _scheduledCompletionCallback;
+    /// <summary>用户勾选的续录完成回调：手动停止或定时结束续录后都要执行原定时动作。</summary>
+    private Action? _resumeCompletionCallback;
+    private ScheduledPostAction _scheduledPostAction = ScheduledPostAction.None;
+    private string? _scheduledTaskId;
     private bool _stalledWarned;
     private long _lastDiskCheckTick;
+    private long _sessionBytes;
+    private int _networkCachingMs = PlayerService.DefaultNetworkCachingMs;
     private bool _disposed;
 
     public bool IsRecording => _service.IsRecording;
@@ -50,6 +56,7 @@ internal sealed class RecordingController : IDisposable
     public void SetDirectory(string? directory)
     {
         _directory = directory?.Trim() ?? string.Empty;
+        _service.SetRecordingRoot(_directory);
     }
 
     public void SetTimedStopMinutes(int minutes)
@@ -61,9 +68,20 @@ internal sealed class RecordingController : IDisposable
         _setStatus(msg, AppStatusSeverity.Normal, false);
     }
 
+    /// <summary>录像结束或切换会话时清理定时停录状态，避免遗留到下一场手动录像。</summary>
+    private void ClearTimedState()
+    {
+        _timedStopDuration = null;
+        _scheduledCompletionCallback = null;
+        _resumeCompletionCallback = null;
+        if (!_playerPanel.IsDisposed)
+            _playerPanel.SetTimedRecordMinutes(0);
+    }
+
     public void SetConvertToMp4(bool enabled, bool notifyIfMissingFfmpeg = false)
     {
         _convertToMp4 = enabled;
+        _service.ConvertToMp4 = enabled;
         _playerPanel.SetRecordConvertMp4(enabled);
         if (enabled && notifyIfMissingFfmpeg && RecordingService.FindFfmpegExecutable() is null)
         {
@@ -103,11 +121,19 @@ internal sealed class RecordingController : IDisposable
             return;
         }
 
-        _scheduledCompletionCallback = null;
+        ClearTimedState();
+        _scheduledPostAction = ScheduledPostAction.None;
+        _scheduledTaskId = null;
         StartCore(channel, networkCachingMs, $"● 开始录像：{channel.Name}", $"● 正在录像：{channel.Name}");
     }
 
-    public bool StartScheduled(Channel channel, int networkCachingMs, int durationMinutes, Action onCompleted)
+    public bool StartScheduled(
+        Channel channel,
+        int networkCachingMs,
+        int durationMinutes,
+        Action onCompleted,
+        ScheduledPostAction postAction = ScheduledPostAction.None,
+        string? scheduledTaskId = null)
     {
         if (_disposed)
             return false;
@@ -122,22 +148,34 @@ internal sealed class RecordingController : IDisposable
         _timedStopDuration = TimeSpan.FromMinutes(clamped);
         _playerPanel.SetTimedRecordMinutes(clamped);
         _scheduledCompletionCallback = onCompleted;
+        _resumeCompletionCallback = null;
 
+        _scheduledTaskId = scheduledTaskId;
+        _scheduledPostAction = postAction;
         return StartCore(
             channel,
             networkCachingMs,
             $"● 已启动定时录像：{channel.Name}（{clamped} 分钟）",
-            $"● 定时录像中：{channel.Name}（计划 {clamped} 分钟）");
+            $"● 定时录像中：{channel.Name}（计划 {clamped} 分钟）",
+            clamped);
     }
 
-    private bool StartCore(Channel channel, int networkCachingMs, string osdText, string statusPrefix)
+    private bool StartCore(
+        Channel channel,
+        int networkCachingMs,
+        string osdText,
+        string statusPrefix,
+        int? plannedDurationMinutes = null)
     {
+        // 新会话开始前先清零上场遗留值，避免磁盘检查串扰
+        _sessionBytes = 0;
+        _resumeCompletionCallback = null;
         var freeBytes = RecordingService.GetAvailableDiskBytes(EffectiveDirectory);
-        if (freeBytes < MinFreeDiskBytes)
+        if (freeBytes < MinFreeDiskBytes + _sessionBytes)
         {
-            _scheduledCompletionCallback = null;
-            _playerPanel.ShowOsd("磁盘可用空间不足 500 MB，无法开始录像", 3000);
-            _setStatus("磁盘可用空间不足 500 MB，请清理空间或更换录像目录", AppStatusSeverity.Warning, false);
+            ClearTimedState();
+            _playerPanel.ShowOsd("磁盘可用空间不足，无法开始录像", 3000);
+            _setStatus("磁盘可用空间不足（需预留已录大小 + 500 MB），请清理空间或更换录像目录", AppStatusSeverity.Warning, false);
             return false;
         }
 
@@ -145,7 +183,10 @@ internal sealed class RecordingController : IDisposable
         {
             _stalledWarned = false;
             _lastDiskCheckTick = Environment.TickCount64;
-            var outputPath = _service.Start(channel, _directory, networkCachingMs);
+            _networkCachingMs = networkCachingMs;
+            var outputPath = _service.Start(
+                channel, _directory, networkCachingMs,
+                _scheduledPostAction, _scheduledTaskId, plannedDurationMinutes);
             _uiTimer.Start();
             RefreshUi();
             _playerPanel.ShowOsd(osdText, 2400);
@@ -154,7 +195,7 @@ internal sealed class RecordingController : IDisposable
         }
         catch (Exception ex)
         {
-            _scheduledCompletionCallback = null;
+            ClearTimedState();
             _uiTimer.Stop();
             ResetUi();
             _playerPanel.ShowOsd($"录像启动失败：{ex.Message}", 3200);
@@ -165,7 +206,9 @@ internal sealed class RecordingController : IDisposable
 
     public RecordingResult? Stop(bool silentIfIdle = true)
     {
-        _scheduledCompletionCallback = null;
+        // 用户显式勾选的续录动作在本次录像结束时执行；手动停止时也要带上回调
+        var resumeCompletion = _resumeCompletionCallback;
+        ClearTimedState();
         _uiTimer.Stop();
         var result = _service.Stop();
         ResetUi();
@@ -177,7 +220,7 @@ internal sealed class RecordingController : IDisposable
             return null;
         }
 
-        FinalizeAndNotify(result);
+        FinalizeAndNotify(result, resumeCompletion);
         return result;
     }
 
@@ -256,6 +299,7 @@ internal sealed class RecordingController : IDisposable
             {
                 if (_disposed)
                     return;
+                ClearTimedState();
                 _uiTimer.Stop();
                 ResetUi();
                 FinalizeAndNotify(result);
@@ -274,6 +318,7 @@ internal sealed class RecordingController : IDisposable
         if (!_disposed &&
             _convertToMp4 &&
             result.FileBytes > 0 &&
+            !result.VideoFilePath.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase) &&
             RecordingService.FindFfmpegExecutable() is not null)
         {
             _setStatus("正在使用 FFmpeg 无损封装 MP4，请稍候…", AppStatusSeverity.Normal, false);
@@ -338,12 +383,14 @@ internal sealed class RecordingController : IDisposable
 
         var elapsed = _service.Elapsed;
         var fileBytes = _service.CurrentFileBytes;
+        _service.HeartbeatIfNeeded();
+        _sessionBytes = fileBytes;
         _playerPanel.SetRecordingState(true, elapsed);
 
         if (_timedStopDuration is { } limit && elapsed >= limit)
         {
             var onFinished = _scheduledCompletionCallback;
-            _scheduledCompletionCallback = null;
+            ClearTimedState();
             _uiTimer.Stop();
             var result = _service.Stop();
             ResetUi();
@@ -369,8 +416,10 @@ internal sealed class RecordingController : IDisposable
         if (nowTick - _lastDiskCheckTick >= 5000)
         {
             _lastDiskCheckTick = nowTick;
-            if (RecordingService.GetAvailableDiskBytes(EffectiveDirectory) < MinFreeDiskBytes)
+            var needed = MinFreeDiskBytes + Math.Max(0L, _sessionBytes);
+            if (RecordingService.GetAvailableDiskBytes(EffectiveDirectory) < needed)
             {
+                ClearTimedState();
                 _uiTimer.Stop();
                 var result = _service.Stop();
                 ResetUi();
@@ -404,6 +453,112 @@ internal sealed class RecordingController : IDisposable
             _playerPanel.SetRecordingState(false, TimeSpan.Zero);
         if (!_badge.IsDisposed)
             _badge.HideBadge();
+    }
+
+    /// <summary>扫描可恢复会话；持有 session.lock 的活跃会话会被跳过。</summary>
+    public IReadOnlyList<RecordingSessionState> GetRecoverableSessions()
+    {
+        var result = new List<RecordingSessionState>();
+        if (_disposed)
+            return result;
+        foreach (var dir in _service.EnumerateRecoverableSessionDirectories())
+        {
+            if (RecordingSessionStore.IsLockHeld(dir))
+                continue;
+            var state = RecordingSessionStore.Load(dir);
+            if (state is null)
+                continue;
+            if (state.Status == RecordingSessionStatus.Completed ||
+                state.Status == RecordingSessionStatus.Discarded)
+                continue;
+            if (state.Status == RecordingSessionStatus.Recording)
+            {
+                state.Status = RecordingSessionStatus.Interrupted;
+                RecordingSessionStore.TrySave(dir, state);
+            }
+            result.Add(state);
+        }
+        return result;
+    }
+
+    public bool ResumeSession(string sessionId, bool preservePostAction, Action? onCompleted = null)
+    {
+        if (_disposed || _service.IsRecording)
+            return false;
+        _timedStopDuration = null;
+        _scheduledCompletionCallback = null;
+        _resumeCompletionCallback = null;
+
+        // 磁盘检查须计入上一场已落盘的所有分段，不能沿用当前会话的 _sessionBytes（此时为 0）
+        var recordedBytes = _service.GetSessionRecordedBytes(sessionId);
+        var needed = MinFreeDiskBytes + Math.Max(0L, recordedBytes);
+        if (RecordingService.GetAvailableDiskBytes(EffectiveDirectory) < needed)
+        {
+            _setStatus("磁盘可用空间不足，无法续录", AppStatusSeverity.Warning, false);
+            return false;
+        }
+        try
+        {
+            var path = _service.StartResume(sessionId, preservePostAction, _networkCachingMs);
+            // StartResume 会 seal 末段并刷新账本，必须重新读取才能拿到正确的已录时长
+            var state = _service.FindRecoverableSession(sessionId);
+
+            if (preservePostAction && state is not null && state.OriginalPostAction != ScheduledPostAction.None)
+                _resumeCompletionCallback = onCompleted;
+
+            // 无论是否勾选原定时动作，都按剩余计划时长恢复定时停录；
+            // 复选框只决定停录后是否执行关机/关软件（onCompleted 只在勾选时传入）。
+            _timedStopDuration = null;
+            _scheduledCompletionCallback = null;
+            var remaining = state?.GetRemainingPlannedDuration();
+            if (remaining is not null)
+            {
+                _timedStopDuration = remaining;
+                _playerPanel.SetTimedRecordMinutes((int)Math.Ceiling(remaining.Value.TotalMinutes));
+                _scheduledCompletionCallback = preservePostAction ? onCompleted : null;
+            }
+
+            _sessionBytes = 0;
+            _uiTimer.Start();
+            RefreshUi();
+            _playerPanel.ShowOsd($"● 已续录：{Path.GetFileName(path)}", 2400);
+            _setStatus($"已从中断处续录：{path}", AppStatusSeverity.Normal, false);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _timedStopDuration = null;
+            _scheduledCompletionCallback = null;
+            _resumeCompletionCallback = null;
+            _setStatus($"续录失败：{ex.Message}", AppStatusSeverity.Error, false);
+            return false;
+        }
+    }
+
+    public RecordingResult? SaveRecoveredSession(string sessionId)
+    {
+        if (_disposed)
+            return null;
+        try
+        {
+            var result = _service.SaveRecoveredSession(sessionId);
+            if (result is not null)
+                FinalizeAndNotify(result);
+            return result;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"[Recording] 保存中断录像失败：{ex.Message}");
+            _setStatus($"保存中断录像失败：{ex.Message}", AppStatusSeverity.Warning, false);
+            return null;
+        }
+    }
+
+    public void DiscardRecoveredSession(string sessionId)
+    {
+        if (_disposed)
+            return;
+        _service.DiscardRecoveredSession(sessionId);
     }
 
     public void Dispose()
