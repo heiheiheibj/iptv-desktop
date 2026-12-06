@@ -53,6 +53,9 @@ public partial class MainForm : Form
     private bool _firstSubtitleCheckDone;
     private bool _autoResumeLastChannel = true;
     private string _lastChannelKey = string.Empty;
+    private CancellationTokenSource? _updateCts;
+    private bool _updateChecking;
+    private string _skippedUpdateVersion = string.Empty;
 
     public MainForm()
     {
@@ -182,6 +185,7 @@ public partial class MainForm : Form
         _btnExport.Click += (_, _) => ExportCurrentPlaylist();
         _btnPerfCheck.Click += (_, _) => _ = _captionController.RunPerformanceCheckAsync(
             _player, _btnPerfCheck, visible => _playerPanel.SetCaptionButtonVisible(visible));
+        _btnUpdate.Click += (_, _) => _ = CheckForUpdatesManualAsync();
         _btnFavorites.Click += (_, _) => ToggleFavoritesFilter();
         _btnRecent.Click += (_, _) => ToggleRecentFilter();
 
@@ -361,6 +365,7 @@ public partial class MainForm : Form
         _themeFile = settings?.ThemeFile;
         _firstScanPrompted = settings?.FirstScanPrompted ?? false;
         _firstSubtitleCheckDone = settings?.FirstSubtitleCheckDone ?? false;
+        _skippedUpdateVersion = settings?.SkippedUpdateVersion ?? string.Empty;
         _autoResumeLastChannel = settings?.AutoResumeLastChannel ?? true;
         _lastChannelKey = settings?.LastChannelKey ?? string.Empty;
         var cachingMs = settings?.NetworkCachingMs ?? PlayerService.DefaultNetworkCachingMs;
@@ -415,6 +420,8 @@ public partial class MainForm : Form
         _scheduleTimer.Start();
 
         BeginInvoke(() => _ = RunFirstLaunchOnboardingAsync());
+        if (settings?.AutoCheckUpdates ?? true)
+            BeginInvoke(() => _ = RunAutoUpdateCheckAsync());
     }
 
     private async Task RunFirstLaunchOnboardingAsync()
@@ -623,6 +630,7 @@ public partial class MainForm : Form
         _checkController.CancelAll();
         _filterCts?.Cancel();
         _epgCts?.Cancel();
+        _updateCts?.Cancel();
 
         var activeTasks = _catalogController.GetActiveTasks()
             .Concat(_checkController.GetActiveTasks())
@@ -1391,6 +1399,161 @@ public partial class MainForm : Form
                 _statusLabel.ForeColor = Theme.TextSecondary;
                 _statusLabel.Font = Theme.Font(8.5f);
                 break;
+        }
+    }
+
+    private async Task RunAutoUpdateCheckAsync()
+    {
+        if (IsDisposed)
+            return;
+
+        _updateCts?.Cancel();
+        _updateCts?.Dispose();
+        _updateCts = new CancellationTokenSource();
+        var ct = _updateCts.Token;
+
+        try
+        {
+            await Task.Delay(4000, ct).ConfigureAwait(false);
+            if (IsDisposed || !NetworkStatus.IsOnline)
+                return;
+
+            var result = await UpdateService.CheckForUpdatesAsync(cancellationToken: ct).ConfigureAwait(false);
+            if (IsDisposed || ct.IsCancellationRequested || !result.HasUpdate)
+                return;
+
+            BeginInvoke(() =>
+            {
+                if (IsDisposed)
+                    return;
+
+                _btnUpdate.SetDisplay(
+                    $"新版 v{result.LatestVersionText}",
+                    Theme.PrimarySoft,
+                    Theme.Primary,
+                    Theme.SelectionBg,
+                    Theme.Primary);
+
+                if (string.Equals(result.LatestVersionText, _skippedUpdateVersion, StringComparison.OrdinalIgnoreCase))
+                    return;
+
+                ShowUpdateDialog(result);
+            });
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"[Update] 启动静默检查更新失败：{ex.Message}");
+        }
+    }
+
+    private async Task CheckForUpdatesManualAsync()
+    {
+        if (_updateChecking || IsDisposed)
+            return;
+
+        _updateChecking = true;
+        _btnUpdate.Enabled = false;
+        var prevText = _btnUpdate.Text;
+        SetStatus("正在检查 GitHub 最新版本…");
+
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var result = await UpdateService.CheckForUpdatesAsync(cancellationToken: cts.Token).ConfigureAwait(true);
+            if (IsDisposed)
+                return;
+
+            if (result.HasUpdate)
+            {
+                _btnUpdate.SetDisplay(
+                    $"新版 v{result.LatestVersionText}",
+                    Theme.PrimarySoft,
+                    Theme.Primary,
+                    Theme.SelectionBg,
+                    Theme.Primary);
+                SetStatus($"发现新版本 v{result.LatestVersionText}");
+                ShowUpdateDialog(result);
+            }
+            else if (!string.IsNullOrWhiteSpace(result.ErrorMessage))
+            {
+                SetStatus($"检查更新失败：{result.ErrorMessage}", AppStatusSeverity.Warning);
+                if (MessageBox.Show(
+                        this,
+                        $"检查更新失败：{result.ErrorMessage}\n\n是否打开 GitHub 发布页查看最新版本？",
+                        "检查更新",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Warning) == DialogResult.Yes)
+                {
+                    try { UpdateService.OpenReleasePage(result.ReleaseUrl); } catch { }
+                }
+            }
+            else
+            {
+                SetStatus($"当前已是最新版本 v{result.CurrentVersionText}");
+                MessageBox.Show(
+                    this,
+                    $"当前已是最新版本（v{result.CurrentVersionText}）。",
+                    "检查更新",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            }
+        }
+        catch (Exception ex)
+        {
+            if (!IsDisposed)
+            {
+                SetStatus($"检查更新失败：{ex.Message}", AppStatusSeverity.Warning);
+                MessageBox.Show(this, $"检查更新失败：\n{ex.Message}", "检查更新", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+        finally
+        {
+            _updateChecking = false;
+            if (!IsDisposed)
+            {
+                _btnUpdate.Enabled = true;
+                if (_btnUpdate.Text == prevText)
+                    _btnUpdate.Invalidate();
+            }
+        }
+    }
+
+    private void ShowUpdateDialog(UpdateCheckResult result)
+    {
+        if (IsDisposed)
+            return;
+
+        using var dlg = new UpdateDialog(result);
+        dlg.ShowDialog(this);
+
+        if (dlg.SkippedVersionRequested)
+        {
+            _skippedUpdateVersion = result.LatestVersionText;
+            AppSettingsStore.Update(s => s.SkippedUpdateVersion = _skippedUpdateVersion);
+            SetStatus($"已跳过 v{result.LatestVersionText} 弹窗提醒，可随时点击「新版」按钮更新");
+            return;
+        }
+
+        if (dlg.UpdateReadyToRestart && !string.IsNullOrWhiteSpace(dlg.ExtractedPatchDir))
+        {
+            try
+            {
+                UpdateService.LaunchUpdater(dlg.ExtractedPatchDir);
+                Close();
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error("[Update] 启动更新替换脚本失败", ex);
+                MessageBox.Show(
+                    this,
+                    $"启动更新程序失败：\n{ex.Message}\n\n也可前往 GitHub 发布页手动覆盖。",
+                    "软件更新",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+            }
         }
     }
 }

@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet('All', 'Lite', 'Subtitle', 'Full')]
+    [ValidateSet('All', 'Lite', 'Subtitle', 'Full', 'Patch')]
     [string]$Variant = 'All'
 )
 
@@ -62,15 +62,7 @@ foreach ($sub in @('Models', 'runtimes', 'Config')) {
     if (Test-Path $p) { cmd /c rd /s /q $p }
 }
 
-if (-not (Test-Path (Join-Path $vlc 'libvlc.dll'))) {
-    Write-Warning 'VLC runtime not found; embedded player will be unavailable.'
-} else {
-    $vlcOut = Join-Path $stage 'vlc'
-    New-Item -ItemType Directory -Path $vlcOut -Force | Out-Null
-    Copy-Item (Join-Path $vlc 'libvlc.dll') $vlcOut -Force
-    Copy-Item (Join-Path $vlc 'libvlccore.dll') $vlcOut -Force
-    Copy-Item (Join-Path $vlc 'plugins') (Join-Path $vlcOut 'plugins') -Recurse -Force
-}
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $themesSrc = Join-Path $root 'themes'
 if (Test-Path $themesSrc) {
@@ -79,35 +71,46 @@ if (Test-Path $themesSrc) {
     Copy-Item (Join-Path $themesSrc '*') $themesOut -Force
 }
 
-$m3uSrc = Join-Path $root 'data\index.m3u'
-if (Test-Path $m3uSrc) {
-    $dataOut = Join-Path $stage 'data'
-    New-Item -ItemType Directory -Path $dataOut -Force | Out-Null
-    Copy-Item $m3uSrc (Join-Path $dataOut 'index.m3u') -Force
-    Write-Host ("Bundled M3U: {0:N1} MB" -f ((Get-Item $m3uSrc).Length / 1MB))
-}
-
-Write-Host 'Bundling logo seed cache into stage...'
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-if (Test-Path $logoSeedSrc) {
-    Get-ChildItem $logoSeedSrc -Filter '*.img' | ForEach-Object {
-        $dst = Join-Path $seedStore $_.Name
-        if (-not (Test-Path $dst)) { Copy-Item $_.FullName $dst }
+if ($Variant -ne 'Patch') {
+    if (-not (Test-Path (Join-Path $vlc 'libvlc.dll'))) {
+        Write-Warning 'VLC runtime not found; embedded player will be unavailable.'
+    } else {
+        $vlcOut = Join-Path $stage 'vlc'
+        New-Item -ItemType Directory -Path $vlcOut -Force | Out-Null
+        Copy-Item (Join-Path $vlc 'libvlc.dll') $vlcOut -Force
+        Copy-Item (Join-Path $vlc 'libvlccore.dll') $vlcOut -Force
+        Copy-Item (Join-Path $vlc 'plugins') (Join-Path $vlcOut 'plugins') -Recurse -Force
     }
-}
-$seedZipOut = Join-Path $stage 'logos-seed.zip'
-if (Test-Path $seedZipOut) { Remove-Item $seedZipOut -Force }
-$seedCount = (Get-ChildItem $seedStore -Filter '*.img').Count
-if ($seedCount -gt 0) {
-    [System.IO.Compression.ZipFile]::CreateFromDirectory(
-        $seedStore,
-        $seedZipOut,
-        [System.IO.Compression.CompressionLevel]::Fastest,
-        $false)
-    $zipSizeMB = [math]::Round(((Get-Item $seedZipOut).Length) / 1MB, 1)
-    Write-Host ("Logo seed bundled: {0} files -> logos-seed.zip ({1} MB)" -f $seedCount, $zipSizeMB)
-} else {
-    Write-Host 'Logo seed store empty; skipped logos-seed.zip.'
+
+    $m3uSrc = Join-Path $root 'data\index.m3u'
+    if (Test-Path $m3uSrc) {
+        $dataOut = Join-Path $stage 'data'
+        New-Item -ItemType Directory -Path $dataOut -Force | Out-Null
+        Copy-Item $m3uSrc (Join-Path $dataOut 'index.m3u') -Force
+        Write-Host ("Bundled M3U: {0:N1} MB" -f ((Get-Item $m3uSrc).Length / 1MB))
+    }
+
+    Write-Host 'Bundling logo seed cache into stage...'
+    if (Test-Path $logoSeedSrc) {
+        Get-ChildItem $logoSeedSrc -Filter '*.img' | ForEach-Object {
+            $dst = Join-Path $seedStore $_.Name
+            if (-not (Test-Path $dst)) { Copy-Item $_.FullName $dst }
+        }
+    }
+    $seedZipOut = Join-Path $stage 'logos-seed.zip'
+    if (Test-Path $seedZipOut) { Remove-Item $seedZipOut -Force }
+    $seedCount = (Get-ChildItem $seedStore -Filter '*.img').Count
+    if ($seedCount -gt 0) {
+        [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $seedStore,
+            $seedZipOut,
+            [System.IO.Compression.CompressionLevel]::Fastest,
+            $false)
+        $zipSizeMB = [math]::Round(((Get-Item $seedZipOut).Length) / 1MB, 1)
+        Write-Host ("Logo seed bundled: {0} files -> logos-seed.zip ({1} MB)" -f $seedCount, $zipSizeMB)
+    } else {
+        Write-Host 'Logo seed store empty; skipped logos-seed.zip.'
+    }
 }
 
 function Copy-StageToTarget {
@@ -214,6 +217,32 @@ if ($Variant -eq 'Full') {
     Write-Host "Creating Full Subtitle & Translation (en/ja/ko) edition -> $fullOut"
     Copy-SubtitleBundle -TargetDir $fullOut -IncludeMultilingual $true
 }
+
+# 生成轻量级增量更新包（仅主程序 IptvDesktop.exe + 主题/资源配置，不含 VLC/Models/台标种子），
+# 供已安装任意版本的用户通过内置更新器一键小包升级。
+[xml]$csprojXml = Get-Content $project
+$appVersion = ($csprojXml.Project.PropertyGroup | ForEach-Object { $_.Version } | Where-Object { $_ } | Select-Object -First 1)
+if ([string]::IsNullOrWhiteSpace($appVersion)) { $appVersion = '1.0.0' }
+$patchZip = Join-Path $publishRoot "IptvDesktop-v$appVersion-Patch-win-x64.zip"
+$patchStage = Join-Path $publishRoot '_patch_stage'
+if (Test-Path $patchStage) { cmd /c rd /s /q $patchStage }
+if (Test-Path $patchZip) { Remove-Item $patchZip -Force }
+New-Item -ItemType Directory -Force -Path $patchStage | Out-Null
+Copy-Item (Join-Path $stage 'IptvDesktop.exe') $patchStage -Force
+foreach ($lightSub in @('themes', 'Resources')) {
+    $srcSub = Join-Path $stage $lightSub
+    if (Test-Path $srcSub) {
+        Copy-Item $srcSub (Join-Path $patchStage $lightSub) -Recurse -Force
+    }
+}
+[System.IO.Compression.ZipFile]::CreateFromDirectory(
+    $patchStage,
+    $patchZip,
+    [System.IO.Compression.CompressionLevel]::Optimal,
+    $false)
+$patchSizeMB = [math]::Round(((Get-Item $patchZip).Length) / 1MB, 1)
+Write-Host ("Created small patch package -> {0} ({1} MB)" -f $patchZip, $patchSizeMB)
+if (Test-Path $patchStage) { cmd /c rd /s /q $patchStage }
 
 if (Test-Path $stage) { cmd /c rd /s /q $stage }
 Write-Host 'Publish completed.'

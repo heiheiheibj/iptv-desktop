@@ -19,6 +19,7 @@ public partial class MainForm
     private ActionButton _btnImport = null!;
     private ActionButton _btnExport = null!;
     private ActionButton _btnPerfCheck = null!;
+    private ActionButton _btnUpdate = null!;
     private Label _channelCountBadge = null!;
     private Label _statusLabel = null!;
     private PillProgressBar _progress = null!;
@@ -129,6 +130,7 @@ public partial class MainForm
         _btnImport = new ActionButton("片源管理", VectorIconKind.Refresh, Theme.SurfaceMuted, Theme.TextSecondary, Theme.SurfaceHover, Theme.Border);
         _btnExport = new ActionButton("导出", VectorIconKind.Export, Theme.SurfaceMuted, Theme.TextSecondary, Theme.SurfaceHover, Theme.Border);
         _btnPerfCheck = new ActionButton("性能检查", VectorIconKind.Gauge, Theme.PrimarySoft, Theme.Primary, Theme.SelectionBg, Theme.PrimarySoft) { Visible = false };
+        _btnUpdate = new ActionButton("检查更新", VectorIconKind.Refresh, Theme.SurfaceMuted, Theme.TextSecondary, Theme.SurfaceHover, Theme.Border);
 
         _numericConcurrency = new NumericUpDown
         {
@@ -160,6 +162,7 @@ public partial class MainForm
         actionsFlow.Controls.Add(_btnImport);
         actionsFlow.Controls.Add(_btnExport);
         actionsFlow.Controls.Add(_btnPerfCheck);
+        actionsFlow.Controls.Add(_btnUpdate);
         // 并发/超时对普通用户过于技术化，固定用默认值（16 路 / 6 秒），控件保留供代码读取默认值。
 
         // Status & progress area (right-aligned)
@@ -342,6 +345,18 @@ public partial class MainForm
             _fg = Theme.MapColor(_fg, previous, current);
             _hoverBg = Theme.MapColor(_hoverBg, previous, current);
             _borderColor = Theme.MapColor(_borderColor, previous, current);
+            Invalidate();
+        }
+
+        public void SetDisplay(string text, Color bg, Color fg, Color hoverBg, Color borderColor)
+        {
+            Text = text;
+            AccessibleName = text;
+            _bg = bg;
+            _fg = fg;
+            _hoverBg = hoverBg;
+            _borderColor = borderColor;
+            Width = TextRenderer.MeasureText(text, Font).Width + 40;
             Invalidate();
         }
 

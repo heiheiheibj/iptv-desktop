@@ -27,5 +27,9 @@ public sealed class AppSettings
     public string WindowBounds { get; set; } = string.Empty;
     /// <summary>上次关闭时的窗口状态（FormWindowState 的 int 值）。</summary>
     public int WindowStateSaved { get; set; } = (int)FormWindowState.Normal;
+    /// <summary>启动时是否静默检查 GitHub 新版本。</summary>
+    public bool AutoCheckUpdates { get; set; } = true;
+    /// <summary>用户选择跳过提示的版本号（如 "1.12.7"）。</summary>
+    public string SkippedUpdateVersion { get; set; } = string.Empty;
     public DateTimeOffset UpdatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
 }
