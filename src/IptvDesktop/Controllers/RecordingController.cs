@@ -59,6 +59,10 @@ internal sealed class RecordingController : IDisposable
         _service.SetRecordingRoot(_directory);
     }
 
+    /// <summary>同步字幕设置里的外挂 SRT 停留时长（毫秒）。</summary>
+    public void SetSubtitleHoldMs(int ms) =>
+        _service.SubtitleHoldMs = Math.Clamp(ms, 1000, 15000);
+
     public void SetTimedStopMinutes(int minutes)
     {
         _timedStopDuration = minutes > 0 ? TimeSpan.FromMinutes(minutes) : null;

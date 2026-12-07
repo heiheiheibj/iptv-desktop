@@ -11,18 +11,29 @@ namespace IptvDesktop.Services;
 internal static class SecretProtector
 {
     public const string Prefix = "dpapi:";
+    public const string EpgPrefix = "dpapi-epg:";
     private static readonly byte[] Entropy = Encoding.UTF8.GetBytes("IptvDesktop.TranslationApiKey.v1");
+    private static readonly byte[] EpgEntropy = Encoding.UTF8.GetBytes("IptvDesktop.EpgApiKey.v1");
 
     public static bool IsProtected(string? value) =>
-        !string.IsNullOrEmpty(value) && value.StartsWith(Prefix, StringComparison.Ordinal);
+        !string.IsNullOrEmpty(value) && value.StartsWith(Prefix, StringComparison.Ordinal)
+        || !string.IsNullOrEmpty(value) && value.StartsWith(EpgPrefix, StringComparison.Ordinal);
 
-    public static string Protect(string? plainText)
+    /// <summary>EPG API Key 使用独立 entropy，避免与翻译 Key 的密文上下文混用。</summary>
+    public static string ProtectEpg(string? plainText) => ProtectWith(plainText, EpgPrefix, EpgEntropy);
+
+    /// <summary>历史明文原样返回；密文解密失败返回空，绝不把密文当作 Key 使用。</summary>
+    public static string UnprotectEpg(string? storedValue) => UnprotectWith(storedValue, EpgPrefix, EpgEntropy);
+
+    public static string Protect(string? plainText) => ProtectWith(plainText, Prefix, Entropy);
+
+    private static string ProtectWith(string? plainText, string prefix, byte[] entropy)
     {
         if (string.IsNullOrWhiteSpace(plainText))
             return string.Empty;
 
         var trimmed = plainText.Trim();
-        if (IsProtected(trimmed))
+        if (trimmed.StartsWith(prefix, StringComparison.Ordinal))
             return trimmed;
 
         try
@@ -30,8 +41,8 @@ internal static class SecretProtector
             var plainBytes = Encoding.UTF8.GetBytes(trimmed);
             try
             {
-                var cipherBytes = CryptBytes(plainBytes, protect: true);
-                return Prefix + Convert.ToBase64String(cipherBytes);
+                var cipherBytes = CryptBytes(plainBytes, entropy, protect: true);
+                return prefix + Convert.ToBase64String(cipherBytes);
             }
             finally
             {
@@ -45,19 +56,24 @@ internal static class SecretProtector
         }
     }
 
-    public static string Unprotect(string? storedValue)
+    public static string Unprotect(string? storedValue) => UnprotectWith(storedValue, Prefix, Entropy);
+
+    private static string UnprotectWith(string? storedValue, string prefix, byte[] entropy)
     {
         if (string.IsNullOrWhiteSpace(storedValue))
             return string.Empty;
 
         var trimmed = storedValue.Trim();
-        if (!IsProtected(trimmed))
-            return trimmed;
+        if (!trimmed.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            // 历史明文配置：原样返回，由调用方在下次保存时完成加密迁移。
+            return IsProtected(trimmed) ? string.Empty : trimmed;
+        }
 
         try
         {
-            var cipherBytes = Convert.FromBase64String(trimmed[Prefix.Length..]);
-            var plainBytes = CryptBytes(cipherBytes, protect: false);
+            var cipherBytes = Convert.FromBase64String(trimmed[prefix.Length..]);
+            var plainBytes = CryptBytes(cipherBytes, entropy, protect: false);
             try
             {
                 return Encoding.UTF8.GetString(plainBytes);
@@ -108,18 +124,18 @@ internal static class SecretProtector
     [DllImport("kernel32.dll")]
     private static extern nint LocalFree(nint hMem);
 
-    private static byte[] CryptBytes(byte[] input, bool protect)
+    private static byte[] CryptBytes(byte[] input, byte[] entropy, bool protect)
     {
         nint pIn = Marshal.AllocHGlobal(input.Length);
-        nint pEntropy = Marshal.AllocHGlobal(Entropy.Length);
+        nint pEntropy = Marshal.AllocHGlobal(entropy.Length);
         var outBlob = default(DataBlob);
         try
         {
             Marshal.Copy(input, 0, pIn, input.Length);
-            Marshal.Copy(Entropy, 0, pEntropy, Entropy.Length);
+            Marshal.Copy(entropy, 0, pEntropy, entropy.Length);
 
             var inBlob = new DataBlob { cbData = input.Length, pbData = pIn };
-            var entropyBlob = new DataBlob { cbData = Entropy.Length, pbData = pEntropy };
+            var entropyBlob = new DataBlob { cbData = entropy.Length, pbData = pEntropy };
 
             bool ok = protect
                 ? CryptProtectData(ref inBlob, null, ref entropyBlob, nint.Zero, nint.Zero, CryptProtectUiForbidden, out outBlob)

@@ -1,3 +1,4 @@
+using IptvDesktop.Audio;
 using IptvDesktop.Config;
 using IptvDesktop.Controls;
 using IptvDesktop.Services;
@@ -24,12 +25,16 @@ public sealed class CaptionController : IDisposable
     private bool _toggling;
     private bool _perfChecking;
     private bool _windowVisible = true;
+    private bool _videoRebuildPending;
+    private bool _resumeCaptionAfterRebuild;
     private bool _disposed;
 
     public SubtitleOptions Options => _options;
     public bool HasSubtitleAssets => SubtitleOptions.HasSubtitleAssets(_options);
     public bool IsFeatureAvailable => SubtitleOptions.IsSubtitleFeatureAvailable(_options);
     public event Action<string>? SubtitleCommitted;
+    /// <summary>设置已保存，主界面据此同步录像 SRT 停留时长等跨模块设置。</summary>
+    public event Action<SubtitleOptions>? OptionsSaved;
 
     public CaptionController(
         Control owner,
@@ -60,6 +65,79 @@ public sealed class CaptionController : IDisposable
         _playerPanel.SetCaptionActive(false);
     }
 
+    /// <summary>硬解切换重建 LibVLC 后，重新绑定新的音频回调以恢复正在运行的字幕。</summary>
+    public void OnPlayerPipelineRebuilt(PlayerService? player)
+    {
+        if (_toggling)
+            return;
+
+        bool pending = _videoRebuildPending;
+        bool resume = pending ? _resumeCaptionAfterRebuild : _coordinator is { IsEnabled: true };
+        _videoRebuildPending = false;
+        _resumeCaptionAfterRebuild = false;
+
+        if (!resume)
+        {
+            // 字幕当前关闭：丢弃仍绑定旧音频回调的协调器，下次开启时才会用新回调重建。
+            var stale = _coordinator;
+            _coordinator = null;
+            stale?.Disable();
+            stale?.Dispose();
+            return;
+        }
+
+        if (_disposed || player is not { IsReady: true } ||
+            player.AudioOutput is not { IsAttached: true } audioOutput)
+            return;
+
+        try
+        {
+            var old = _coordinator;
+            _coordinator = null;
+            old?.Disable();
+            old?.Dispose();
+            _coordinator = CreateCoordinator(audioOutput);
+            _ = _coordinator.EnableAsync();
+            _anchorTimer.Start();
+            _playerPanel.SetCaptionActive(true, _options.Speech.Language);
+            _setStatus("视频解码设置已切换，实时字幕已重新绑定", AppStatusSeverity.Normal, false);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"[Caption] 重建字幕管线失败：{ex.Message}");
+            _setStatus($"视频解码已切换，但字幕重新绑定失败：{ex.Message}", AppStatusSeverity.Warning, false);
+        }
+    }
+
+    /// <summary>新视频管线构建失败：旧实例仍在，恢复设置页提前停掉的字幕并清除待处理标志。</summary>
+    private void RestoreCaptionAfterFailedVideoRebuild()
+    {
+        bool resume = _videoRebuildPending && _resumeCaptionAfterRebuild;
+        _videoRebuildPending = false;
+        _resumeCaptionAfterRebuild = false;
+        if (resume && _coordinator is not null && !_coordinator.IsEnabled)
+        {
+            _ = _coordinator.EnableAsync();
+            _anchorTimer.Start();
+            _playerPanel.SetCaptionActive(true, _options.Speech.Language);
+        }
+        _setStatus("画面解码切换失败，已保留原播放器设置" + (resume ? "并恢复字幕" : ""),
+            AppStatusSeverity.Warning, false);
+    }
+
+    private SubtitleCoordinator CreateCoordinator(VlcAudioOutput audioOutput)
+    {
+        var coordinator = new SubtitleCoordinator(_options, audioOutput);
+        coordinator.SubtitleCommitted += text => SubtitleCommitted?.Invoke(text);
+        coordinator.SubtitleFinalizedPair += (source, chinese) => RecordHistory(source, chinese);
+        coordinator.StatusMessage += msg =>
+        {
+            if (!_owner.IsDisposed)
+                _owner.BeginInvoke(() => _setStatus(msg, AppStatusSeverity.Warning, false));
+        };
+        return coordinator;
+    }
+
     public async Task ToggleAsync(PlayerService? player)
     {
         if (_toggling)
@@ -70,11 +148,13 @@ public sealed class CaptionController : IDisposable
             active.Disable();
             _anchorTimer.Stop();
             _playerPanel.SetCaptionActive(false);
-            _setStatus("实时字幕已关闭", AppStatusSeverity.Normal, false);
+            if (player is { IsReady: true })
+                _ = player.SetAudioCaptureRequiredAsync(false);
+            _setStatus("实时字幕已关闭（已恢复原生低抖动音频输出）", AppStatusSeverity.Normal, false);
             return;
         }
 
-        if (player is null || !player.IsReady || player.AudioOutput is not { IsAttached: true } audioOutput)
+        if (player is null || !player.IsReady || !HasSubtitleAssets)
         {
             _setStatus("实时字幕不可用：音频回调未就绪（可能已回退原生音频输出）", AppStatusSeverity.Warning, false);
             return;
@@ -86,6 +166,18 @@ public sealed class CaptionController : IDisposable
             if (!await EnsureTranslationServiceReadyAsync().ConfigureAwait(true))
                 return;
 
+            if (player.AudioOutput is not { IsAttached: true })
+            {
+                _setStatus("正在启用实时字幕音频采样通路…", AppStatusSeverity.Normal, false);
+                var attached = await player.SetAudioCaptureRequiredAsync(true).ConfigureAwait(true);
+                if (!attached || player.AudioOutput is not { IsAttached: true })
+                {
+                    _setStatus("实时字幕不可用：音频回调未就绪（可能已回退原生音频输出）", AppStatusSeverity.Warning, false);
+                    return;
+                }
+            }
+            var audioOutput = player.AudioOutput!;
+
             if (!SubtitleOptions.HasModelForLanguage(_options, _options.Speech.Language) &&
                 SubtitleOptions.HasModelForLanguage(_options, "en"))
             {
@@ -96,17 +188,7 @@ public sealed class CaptionController : IDisposable
             var langName = SubtitleOptions.GetLanguageDisplayName(_options.Speech.Language);
             _setStatus($"正在加载 Whisper {langName}识别模型…", AppStatusSeverity.Normal, false);
 
-            if (_coordinator is null)
-            {
-                _coordinator = new SubtitleCoordinator(_options, audioOutput);
-                _coordinator.SubtitleCommitted += text => SubtitleCommitted?.Invoke(text);
-                _coordinator.SubtitleFinalizedPair += (source, chinese) => RecordHistory(source, chinese);
-                _coordinator.StatusMessage += msg =>
-                {
-                    if (!_owner.IsDisposed)
-                        _owner.BeginInvoke(() => _setStatus(msg, AppStatusSeverity.Warning, false));
-                };
-            }
+            _coordinator ??= CreateCoordinator(audioOutput);
 
             _coordinator.SubtitleWindow.SetUserVisible(_windowVisible);
             _coordinator.SubtitleWindow.UpdateAnchorBounds(_playerPanel.GetVideoScreenBounds());
@@ -310,6 +392,13 @@ public sealed class CaptionController : IDisposable
         AddLangItem("yue", "识别语言：粤语 (yue · 社区微调)");
         _menu.Items.Add(new ToolStripSeparator());
 
+        var streamingItem = new ToolStripMenuItem("流式预览字幕（草稿先出 · 句末精校）")
+        {
+            Checked = _options.Speech.StreamingPreview
+        };
+        streamingItem.Click += (_, _) => ToggleStreamingPreview(player);
+        _menu.Items.Add(streamingItem);
+
         var bilingualItem = new ToolStripMenuItem("显示双语对照（原文 + 中文）")
         {
             Checked = _options.Subtitle.ShowBilingual
@@ -329,10 +418,129 @@ public sealed class CaptionController : IDisposable
         _menu.Items.Add("字幕字号缩小 (-2px)", null, (_, _) => AdjustSubtitleFontSize(player, -2));
         _menu.Items.Add("查看最近字幕记录…", null, (_, _) => ShowHistoryDialog());
         _menu.Items.Add(new ToolStripSeparator());
+
+        AddVideoMenuItems(player);
+
         _menu.Items.Add("性能检查（探测独显并推荐方案）…", null, (_, _) => _ = RunPerformanceCheckAsync(player));
         _menu.Items.Add("字幕与翻译设置…", null, (_, _) => ShowSettingsDialog(player));
 
         _menu.Show(position);
+    }
+
+    /// <summary>控制栏「画面」按钮入口：纯净版/无字幕模型也能切换硬解与反交错。</summary>
+    public void ShowVideoContextMenu(PlayerService? player, Point position)
+    {
+        if (_disposed)
+            return;
+        _menu.Items.Clear();
+        AddVideoMenuItems(player);
+        _menu.Show(position);
+    }
+
+    private void AddVideoMenuItems(PlayerService? player)
+    {
+        var hwMenu = new ToolStripMenuItem("画面硬件解码");
+        var currentHw = SubtitleOptions.NormalizeHardwareDecoding(_options.Video.HardwareDecoding);
+        void AddHwItem(string code, string label)
+        {
+            var item = new ToolStripMenuItem(label) { Checked = currentHw == code };
+            item.Click += (_, _) => _ = SetVideoOptionsAsync(player, hw: code);
+            hwMenu.DropDownItems.Add(item);
+        }
+        AddHwItem("auto", "自动（LibVLC 自选）");
+        AddHwItem("d3d11va", "D3D11 硬件解码");
+        AddHwItem("dxva2", "DXVA2 硬件解码");
+        AddHwItem("none", "关闭硬解（强制软解）");
+        _menu.Items.Add(hwMenu);
+
+        var deintMenu = new ToolStripMenuItem("画面反交错");
+        var currentDeint = SubtitleOptions.NormalizeDeinterlace(_options.Video.Deinterlace);
+        void AddDeintItem(string code, string label)
+        {
+            var item = new ToolStripMenuItem(label) { Checked = currentDeint == code };
+            item.Click += (_, _) => _ = SetVideoOptionsAsync(player, deint: code);
+            deintMenu.DropDownItems.Add(item);
+        }
+        AddDeintItem("auto", "自动");
+        AddDeintItem("on", "开启反交错");
+        AddDeintItem("off", "关闭反交错");
+        _menu.Items.Add(deintMenu);
+
+        var resMenu = new ToolStripMenuItem("多码率画质上限");
+        var currentRes = SubtitleOptions.NormalizeMaxAdaptiveResolution(_options.Video.MaxAdaptiveResolution);
+        void AddResItem(string code, string label)
+        {
+            var item = new ToolStripMenuItem(label) { Checked = currentRes == code };
+            item.Click += (_, _) => _ = SetVideoOptionsAsync(player, maxRes: code);
+            resMenu.DropDownItems.Add(item);
+        }
+        AddResItem("auto", "自动（不限分辨率）");
+        AddResItem("1080", "最高 1080p");
+        AddResItem("720", "最高 720p（省流防卡推荐）");
+        AddResItem("480", "最高 480p（弱网流畅优先）");
+        _menu.Items.Add(resMenu);
+    }
+
+    private void ToggleStreamingPreview(PlayerService? player)
+    {
+        if (_disposed)
+            return;
+
+        _options.Speech.StreamingPreview = !_options.Speech.StreamingPreview;
+        SubtitleOptionsStore.Save(_options);
+        player?.UpdateSubtitleOptions(_options);
+        if (_coordinator is { IsEnabled: true })
+        {
+            _coordinator.Disable();
+            _ = _coordinator.EnableAsync();
+        }
+
+        bool on = _options.Speech.StreamingPreview;
+        _playerPanel.ShowOsd(on ? "已开启流式预览字幕" : "已关闭流式预览字幕", 2200);
+        _setStatus(on
+            ? "流式预览已开启：说话中显示草稿，句末自动精校覆盖"
+            : "流式预览已关闭：按完整句显示字幕",
+            AppStatusSeverity.Normal, false);
+    }
+
+    private async Task SetVideoOptionsAsync(PlayerService? player, string? hw = null, string? deint = null, string? maxRes = null)
+    {
+        if (_disposed)
+            return;
+
+        var oldHw = _options.Video.HardwareDecoding;
+        var oldDeint = _options.Video.Deinterlace;
+        var oldMaxRes = _options.Video.MaxAdaptiveResolution;
+        if (hw is not null)
+            _options.Video.HardwareDecoding = SubtitleOptions.NormalizeHardwareDecoding(hw);
+        if (deint is not null)
+            _options.Video.Deinterlace = SubtitleOptions.NormalizeDeinterlace(deint);
+        if (maxRes is not null)
+            _options.Video.MaxAdaptiveResolution = SubtitleOptions.NormalizeMaxAdaptiveResolution(maxRes);
+        SubtitleOptionsStore.Save(_options);
+        OptionsSaved?.Invoke(_options);
+
+        if (player is not null && !await player.ApplyVideoOptionsAsync(_options).ConfigureAwait(true))
+        {
+            // 新管线构建失败时播放器保持原设置；配置也要回滚，避免显示与实况不符。
+            _options.Video.HardwareDecoding = oldHw;
+            _options.Video.Deinterlace = oldDeint;
+            _options.Video.MaxAdaptiveResolution = oldMaxRes;
+            SubtitleOptionsStore.Save(_options);
+            OptionsSaved?.Invoke(_options);
+            const string fail = "画面解码切换失败，已还原原设置（播放不受影响）";
+            _playerPanel.ShowOsd(fail, 3600);
+            _setStatus(fail, AppStatusSeverity.Warning, false);
+            return;
+        }
+
+        var msg = hw is not null
+            ? $"画面硬件解码：{_options.Video.HardwareDecoding}（已保存）"
+            : deint is not null
+                ? $"画面反交错：{_options.Video.Deinterlace}（已保存）"
+                : $"多码率画质上限：{(string.Equals(_options.Video.MaxAdaptiveResolution, "auto", StringComparison.OrdinalIgnoreCase) ? "不限" : _options.Video.MaxAdaptiveResolution + "p")}（已保存）";
+        _playerPanel.ShowOsd(msg, 2600);
+        _setStatus(msg, AppStatusSeverity.Normal, false);
     }
 
     private void RecordHistory(string sourceText, string chineseText)
@@ -755,15 +963,47 @@ public sealed class CaptionController : IDisposable
         var prevLang = SubtitleOptions.NormalizeLanguage(_options.Speech.Language);
         var prevAccel = SubtitleOptions.NormalizeAccelerationMode(_options.Speech.AccelerationMode);
         var prevStreaming = _options.Speech.StreamingPreview;
+        var prevHw = SubtitleOptions.NormalizeHardwareDecoding(_options.Video.HardwareDecoding);
+        var prevDeint = SubtitleOptions.NormalizeDeinterlace(_options.Video.Deinterlace);
         using var dialog = new SubtitleSettingsDialog(_options, _windowVisible);
         if (dialog.ShowDialog(_owner) != DialogResult.OK)
             return;
 
         dialog.ApplyTo(_options);
         SubtitleOptionsStore.Save(_options);
+        OptionsSaved?.Invoke(_options);
         _windowVisible = dialog.ShowSubtitleWindow;
 
         player?.UpdateSubtitleOptions(_options);
+        var newLang = SubtitleOptions.NormalizeLanguage(_options.Speech.Language);
+        var newAccel = SubtitleOptions.NormalizeAccelerationMode(_options.Speech.AccelerationMode);
+        bool needVideoRebuild = player is not null &&
+            (prevHw != SubtitleOptions.NormalizeHardwareDecoding(_options.Video.HardwareDecoding) ||
+             prevDeint != SubtitleOptions.NormalizeDeinterlace(_options.Video.Deinterlace));
+        bool captionWasEnabled = _coordinator is { IsEnabled: true };
+        bool needStreamingRebind = captionWasEnabled &&
+            (newAccel != prevAccel || _options.Speech.StreamingPreview != prevStreaming);
+
+        if (needVideoRebuild)
+        {
+            // 视频重建会换掉 VlcAudioOutput：先停字幕，待重建完成由 OnPlayerPipelineRebuilt
+            // 用新音频回调一次性恢复，避免与下面的 EnableAsync 并发造成字幕断链。
+            _videoRebuildPending = true;
+            _resumeCaptionAfterRebuild = captionWasEnabled;
+            if (captionWasEnabled)
+            {
+                _coordinator!.Disable();
+                _anchorTimer.Stop();
+                _playerPanel.SetCaptionActive(false);
+            }
+            _ = player!.ApplyVideoOptionsAsync(_options).ContinueWith(t =>
+            {
+                if (t.Status == TaskStatus.RanToCompletion && t.Result)
+                    return;
+                RestoreCaptionAfterFailedVideoRebuild();
+            }, TaskScheduler.FromCurrentSynchronizationContext());
+        }
+
         if (_coordinator is not null)
         {
             _coordinator.ApplyDisplayOptions();
@@ -771,17 +1011,17 @@ public sealed class CaptionController : IDisposable
             if (dialog.ResetPositionRequested)
                 _coordinator.SubtitleWindow.ResetCustomPosition(_playerPanel.GetVideoScreenBounds());
 
-            var newLang = SubtitleOptions.NormalizeLanguage(_options.Speech.Language);
-            var newAccel = SubtitleOptions.NormalizeAccelerationMode(_options.Speech.AccelerationMode);
-            if (_coordinator.IsEnabled &&
-                (newAccel != prevAccel || _options.Speech.StreamingPreview != prevStreaming))
+            if (!needVideoRebuild)
             {
-                _coordinator.Disable();
-                _ = _coordinator.EnableAsync();
-            }
-            else if (newLang != prevLang)
-            {
-                _ = SwitchLanguageAsync(newLang);
+                if (needStreamingRebind)
+                {
+                    _coordinator.Disable();
+                    _ = _coordinator.EnableAsync();
+                }
+                else if (newLang != prevLang)
+                {
+                    _ = SwitchLanguageAsync(newLang);
+                }
             }
         }
 

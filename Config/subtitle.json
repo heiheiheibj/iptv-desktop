@@ -10,6 +10,10 @@
     "ExportDebugWav": false,
     "DebugWavSeconds": 15
   },
+  "Video": {
+    "HardwareDecoding": "auto",
+    "Deinterlace": "auto"
+  },
   "Speech": {
     "Language": "en",
     "ModelPath": "Models/ggml-base.en.bin",
@@ -32,6 +36,8 @@
     "Model": "hy-mt3:latest",
     "TimeoutSeconds": 10,
     "TargetLanguage": "简体中文",
+    "Temperature": 0.2,
+    "MaxTokens": 160,
     "StreamOutput": true
   },
   "Subtitle": {
@@ -42,6 +48,7 @@
     "MinDisplayMs": 2500,
     "MaxDisplayMs": 6000,
     "MaxLines": 2,
-    "ClickThrough": true
+    "ClickThrough": true,
+    "SrtHoldMs": 4000
   }
 }

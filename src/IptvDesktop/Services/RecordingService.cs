@@ -46,6 +46,9 @@ public sealed class RecordingService : IDisposable
     /// <summary>由 RecordingController.SetConvertToMp4 同步；决定多段 concat 的输出容器。</summary>
     public bool ConvertToMp4 { get; set; }
 
+    /// <summary>外挂 SRT 每条字幕停留时长（毫秒），由字幕设置同步。</summary>
+    public int SubtitleHoldMs { get; set; } = 4000;
+
     public bool IsRecording => _isRecording && !_disposed;
     public TimeSpan Elapsed => _isRecording ? _clock.Elapsed : TimeSpan.Zero;
     public string? CurrentFilePath => _outputPath;
@@ -346,7 +349,8 @@ public sealed class RecordingService : IDisposable
                         relative > last.Start ? relative : last.Start + TimeSpan.FromMilliseconds(200), last.Text);
             }
 
-            _subtitles.Add((relative, relative + TimeSpan.FromSeconds(4), clean));
+            var holdMs = Math.Clamp(SubtitleHoldMs, 1000, 15000);
+            _subtitles.Add((relative, relative + TimeSpan.FromMilliseconds(holdMs), clean));
             _lastSubtitleText = clean;
             _subtitlesSinceFlush++;
         }

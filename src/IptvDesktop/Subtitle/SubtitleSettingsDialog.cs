@@ -22,6 +22,15 @@ public sealed class SubtitleSettingsDialog : Form
     private readonly CheckBox _clickThrough = new() { Text = "鼠标点击穿透（取消勾选后可拖动字幕位置）" };
     private readonly CheckBox _showSubtitle = new() { Text = "显示字幕窗口" };
     private readonly NumericUpDown _audioOffsetMs = new() { Minimum = -5000, Maximum = 5000, Increment = 50, Value = 0 };
+    private readonly ComboBox _hwDecode = new() { DropDownStyle = ComboBoxStyle.DropDownList };
+    private readonly ComboBox _deinterlace = new() { DropDownStyle = ComboBoxStyle.DropDownList };
+    private readonly NumericUpDown _temperature = new()
+    {
+        Minimum = 0m, Maximum = 1m, DecimalPlaces = 2, Increment = 0.05m, Value = 0.2m
+    };
+    private readonly NumericUpDown _maxTokens = new() { Minimum = 32, Maximum = 1024, Increment = 16, Value = 160 };
+    private readonly NumericUpDown _streamIntervalMs = new() { Minimum = 600, Maximum = 3000, Increment = 100, Value = 1000 };
+    private readonly NumericUpDown _srtHoldMs = new() { Minimum = 1000, Maximum = 15000, Increment = 500, Value = 4000 };
 
     private SubtitleOptions _workingOptions;
 
@@ -36,7 +45,7 @@ public sealed class SubtitleSettingsDialog : Form
 
         Text = "实时中文字幕与翻译设置";
         Width = 540;
-        Height = 570;
+        Height = 680;
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
@@ -46,7 +55,7 @@ public sealed class SubtitleSettingsDialog : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 2,
-            RowCount = 15,
+            RowCount = 21,
             Padding = new Padding(14)
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 130));
@@ -101,6 +110,18 @@ public sealed class SubtitleSettingsDialog : Form
         _apiKey.Dock = DockStyle.Fill;
         _model.Dock = DockStyle.Fill;
         _textColor.Items.AddRange(new object[] { "白色 (White)", "浅黄色 (Yellow)" });
+        _hwDecode.Dock = DockStyle.Fill;
+        _hwDecode.Items.AddRange(new object[]
+        {
+            "自动（LibVLC 自选）",
+            "D3D11 硬件解码",
+            "DXVA2 硬件解码",
+            "关闭硬解（强制软解）"
+        });
+        SetHwDecodeSelection(options.Video.HardwareDecoding);
+        _deinterlace.Dock = DockStyle.Fill;
+        _deinterlace.Items.AddRange(new object[] { "自动", "开启反交错", "关闭反交错" });
+        SetDeinterlaceSelection(options.Video.Deinterlace);
 
         _endpoint.Text = options.Translation.Endpoint;
         _apiKey.Text = options.Translation.ApiKey;
@@ -112,28 +133,38 @@ public sealed class SubtitleSettingsDialog : Form
         _clickThrough.Checked = options.Subtitle.ClickThrough;
         _showSubtitle.Checked = isWindowVisible;
         _audioOffsetMs.Value = Math.Clamp(options.Audio.AudioSyncOffsetMs, -5000, 5000);
+        _temperature.Value = Math.Clamp((decimal)options.Translation.Temperature, 0m, 1m);
+        _maxTokens.Value = Math.Clamp(options.Translation.MaxTokens, 32, 1024);
+        _streamIntervalMs.Value = Math.Clamp(options.Speech.StreamingIntervalMs, 600, 3000);
+        _srtHoldMs.Value = Math.Clamp(options.Subtitle.SrtHoldMs, 1000, 15000);
 
         AddRow(layout, 0, "识别语言", _language);
         AddRow(layout, 1, "识别加速模式", _accelMode);
         layout.Controls.Add(_streamingPreview, 1, 2);
-        AddRow(layout, 3, "性能方案状态", perfRow);
-        AddRow(layout, 4, "翻译 Endpoint", _endpoint);
-        AddRow(layout, 5, "API Key", _apiKey);
-        AddRow(layout, 6, "模型名称 (Model)", _model);
-        AddRow(layout, 7, "超时时间 (秒)", _timeoutSec);
-        AddRow(layout, 8, "Whisper 线程数", _threads);
-        AddRow(layout, 9, "音画微调 (ms)", _audioOffsetMs);
-        AddRow(layout, 10, "字幕字号 (px)", _fontSize);
-        AddRow(layout, 11, "字幕颜色", _textColor);
+        AddRow(layout, 3, "流式刷新间隔 (ms)", _streamIntervalMs);
+        AddRow(layout, 4, "性能方案状态", perfRow);
+        AddRow(layout, 5, "翻译 Endpoint", _endpoint);
+        AddRow(layout, 6, "API Key", _apiKey);
+        AddRow(layout, 7, "模型名称 (Model)", _model);
+        AddRow(layout, 8, "超时时间 (秒)", _timeoutSec);
+        AddRow(layout, 9, "翻译温度 (0~1)", _temperature);
+        AddRow(layout, 10, "最大输出 Token", _maxTokens);
+        AddRow(layout, 11, "Whisper 线程数", _threads);
+        AddRow(layout, 12, "音画微调 (ms)", _audioOffsetMs);
+        AddRow(layout, 13, "字幕字号 (px)", _fontSize);
+        AddRow(layout, 14, "字幕颜色", _textColor);
+        AddRow(layout, 15, "画面硬件解码", _hwDecode);
+        AddRow(layout, 16, "画面反交错", _deinterlace);
+        AddRow(layout, 17, "录像 SRT 停留 (ms)", _srtHoldMs);
 
         _clickThrough.Dock = DockStyle.Fill;
         _showSubtitle.Dock = DockStyle.Fill;
-        layout.Controls.Add(_clickThrough, 1, 12);
-        layout.Controls.Add(_showSubtitle, 1, 13);
+        layout.Controls.Add(_clickThrough, 1, 18);
+        layout.Controls.Add(_showSubtitle, 1, 19);
 
         var resetPosBtn = new Button { Text = "重置位置到底部居中", AutoSize = true };
         resetPosBtn.Click += (_, _) => ResetPositionRequested = true;
-        layout.Controls.Add(resetPosBtn, 1, 14);
+        layout.Controls.Add(resetPosBtn, 1, 20);
 
         var buttonBar = new FlowLayoutPanel
         {
@@ -173,20 +204,37 @@ public sealed class SubtitleSettingsDialog : Form
         options.Speech.SilenceSplitMs = _workingOptions.Speech.SilenceSplitMs;
         options.Speech.MaxChunkMs = _workingOptions.Speech.MaxChunkMs;
         options.Speech.OverlapMs = _workingOptions.Speech.OverlapMs;
-        options.Speech.StreamingIntervalMs = _workingOptions.Speech.StreamingIntervalMs;
+        options.Speech.StreamingIntervalMs = (int)_streamIntervalMs.Value;
         options.Speech.PerformanceProfile = _workingOptions.Speech.PerformanceProfile;
         options.Speech.LastBenchmarkSummary = _workingOptions.Speech.LastBenchmarkSummary;
         options.Translation.StreamOutput = _workingOptions.Translation.StreamOutput;
+
+        options.Video.HardwareDecoding = _hwDecode.SelectedIndex switch
+        {
+            1 => "d3d11va",
+            2 => "dxva2",
+            3 => "none",
+            _ => "auto"
+        };
+        options.Video.Deinterlace = _deinterlace.SelectedIndex switch
+        {
+            1 => "on",
+            2 => "off",
+            _ => "auto"
+        };
 
         options.Translation.Endpoint = _endpoint.Text.Trim();
         options.Translation.ApiKey = _apiKey.Text.Trim();
         options.Translation.Model = _model.Text.Trim();
         options.Translation.TimeoutSeconds = (int)_timeoutSec.Value;
+        options.Translation.Temperature = (double)_temperature.Value;
+        options.Translation.MaxTokens = (int)_maxTokens.Value;
         options.Speech.WhisperThreads = (int)_threads.Value;
         options.Audio.AudioSyncOffsetMs = (int)_audioOffsetMs.Value;
         options.Subtitle.FontSize = (int)_fontSize.Value;
         options.Subtitle.TextColor = _textColor.SelectedIndex == 1 ? "Yellow" : "White";
         options.Subtitle.ClickThrough = _clickThrough.Checked;
+        options.Subtitle.SrtHoldMs = (int)_srtHoldMs.Value;
         options.Normalize();
     }
 
@@ -196,6 +244,27 @@ public sealed class SubtitleSettingsDialog : Form
         {
             "vulkan" => 1,
             "cpu" => 2,
+            _ => 0
+        };
+    }
+
+    private void SetHwDecodeSelection(string? mode)
+    {
+        _hwDecode.SelectedIndex = SubtitleOptions.NormalizeHardwareDecoding(mode) switch
+        {
+            "d3d11va" => 1,
+            "dxva2" => 2,
+            "none" => 3,
+            _ => 0
+        };
+    }
+
+    private void SetDeinterlaceSelection(string? mode)
+    {
+        _deinterlace.SelectedIndex = SubtitleOptions.NormalizeDeinterlace(mode) switch
+        {
+            "on" => 1,
+            "off" => 2,
             _ => 0
         };
     }

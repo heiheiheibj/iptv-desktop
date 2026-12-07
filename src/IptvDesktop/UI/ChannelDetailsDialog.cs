@@ -99,6 +99,9 @@ public sealed class ChannelDetailsDialog : Form
             $"测活状态：{status?.StatusText ?? "未检测"}",
             $"延迟：{(status is { IsOnline: true } ? $"{status.LatencyMs} ms" : "-")}",
             $"最后检测：{(status is null ? "-" : status.CheckedAtUtc.LocalDateTime.ToString("yyyy-MM-dd HH:mm:ss"))}",
+            $"时移状态：{(status is null ? "未确认时移" : status.TimeShiftText)}",
+            $"时移证据：{(status is null || status.TimeShiftEvidence.Features.Count == 0 ? "-" : status.TimeShiftEvidence.Summary)}",
+            $"时移检测：{(status?.TimeShiftCheckedAtUtc is { } checkedAt ? checkedAt.LocalDateTime.ToString("yyyy-MM-dd HH:mm:ss") : "-")}",
             string.Empty,
             "自定义请求头：",
             channel.Headers.Count == 0
@@ -113,13 +116,22 @@ public sealed class ChannelDetailsDialog : Form
     {
         try
         {
-            var programs = await _epg.GetProgramsAsync(_epgUrl, _channel.Id)
-                .WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(true);
-            if (IsDisposed || programs.Count == 0)
+            // 节目单只来自 EPG API（服务端数据库），用 channel.Key 匹配 API 的 m3u_key；
+            // 未配置 Key / API 不可用时明确提示，不再回退读取 XMLTV gzip 文件。
+            var programs = await _epg.GetProgramsFromApiAsync(_channel.Key)
+                .WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(true);
+            if (IsDisposed)
                 return;
+            if (programs.Count == 0)
+            {
+                _textBox.AppendText(Environment.NewLine + Environment.NewLine
+                    + "【EPG 节目单（当日）】" + Environment.NewLine
+                    + $"（未获取到节目：{_epg.ApiLastError ?? "服务端当日无该频道数据"}）");
+                return;
+            }
             var now = DateTimeOffset.UtcNow;
             var epgText =
-                Environment.NewLine + Environment.NewLine + "【EPG 节目单（当日）】" + Environment.NewLine +
+                Environment.NewLine + Environment.NewLine + "【EPG 节目单（当日）· 来源：EPG API】" + Environment.NewLine +
                 string.Join(Environment.NewLine, programs.Where(p => p.End > now.AddHours(-2)).Take(30)
                     .Select(p => $"{p.Start.LocalDateTime:HH:mm}-{p.End.LocalDateTime:HH:mm}  {p.Title}"));
             if (IsDisposed)

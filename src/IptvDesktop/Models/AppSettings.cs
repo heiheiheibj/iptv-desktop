@@ -33,5 +33,23 @@ public sealed class AppSettings
     public bool AutoCheckUpdates { get; set; } = true;
     /// <summary>用户选择跳过提示的版本号（如 "1.12.7"）。</summary>
     public string SkippedUpdateVersion { get; set; } = string.Empty;
+
+    /// <summary>EPG Flask API 基址；普通客户端只使用 read Key。</summary>
+    public string EpgApiBaseUrl { get; set; } = "https://iptvepg.8x86.com";
+    /// <summary>EPG API Key（DPAPI 加密保存；历史明文值在读取时迁移）。</summary>
+    public string EpgApiKey { get; set; } = string.Empty;
+    /// <summary>是否启用 EPG API 请求；Key 为空时不发送任何请求。</summary>
+    public bool EpgApiEnabled { get; set; } = true;
+
+    /// <summary>是否在线测活后顺带做时移初筛。</summary>
+    public bool TimeShiftProbeEnabled { get; set; } = true;
+    /// <summary>是否允许时移探测访问 RFC1918 私有网段；默认禁止，局域网源需显式开启。</summary>
+    public bool TimeShiftAllowPrivateNetworks { get; set; }
+    /// <summary>
+    /// 历史播放列表 URL 模板；只有明确配置时才发起历史请求。支持 {start}/{end}（ISO8601 UTC）、
+    /// {startUnix}/{endUnix}（Unix 秒）、{startCompact}/{endCompact}（yyyyMMddHHmmss）。
+    /// </summary>
+    public string TimeShiftHistoryUrlTemplate { get; set; } = string.Empty;
+
     public DateTimeOffset UpdatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
 }

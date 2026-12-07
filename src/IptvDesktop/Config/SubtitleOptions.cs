@@ -9,6 +9,8 @@ public sealed class SubtitleOptions
     /// <summary>配置架构版本号：缺省为 0（旧版缓存），加载迁移并 Normalize 后升级为 CurrentSchemaVersion。</summary>
     public int SchemaVersion { get; set; }
     public AudioOptions Audio { get; set; } = new();
+    /// <summary>播放器视频解码设置（硬件解码 / 反交错），与字幕配置一并持久化。</summary>
+    public VideoOptions Video { get; set; } = new();
     public SpeechOptions Speech { get; set; } = new();
     public TranslationOptions Translation { get; set; } = new();
     public SubtitleDisplayOptions Subtitle { get; set; } = new();
@@ -23,6 +25,16 @@ public sealed class SubtitleOptions
         public int SubtitleOffsetMs { get; set; } = 0;
         public bool ExportDebugWav { get; set; } = false;
         public int DebugWavSeconds { get; set; } = 15;
+    }
+
+    public sealed class VideoOptions
+    {
+        /// <summary>硬件解码：auto（LibVLC 默认自动）/ d3d11va / dxva2 / none（强制软解）。</summary>
+        public string HardwareDecoding { get; set; } = "auto";
+        /// <summary>反交错：auto / on / off。</summary>
+        public string Deinterlace { get; set; } = "auto";
+        /// <summary>多码率 HLS 自适应画质上限：auto（不限）/ 1080 / 720 / 480。</summary>
+        public string MaxAdaptiveResolution { get; set; } = "auto";
     }
 
     public sealed class SpeechOptions
@@ -142,6 +154,32 @@ public sealed class SubtitleOptions
             _ => "英文"
         };
 
+    public static string NormalizeHardwareDecoding(string? mode) =>
+        mode?.Trim().ToLowerInvariant() switch
+        {
+            "d3d11va" or "d3d11" => "d3d11va",
+            "dxva2" => "dxva2",
+            "none" or "off" or "disabled" => "none",
+            _ => "auto"
+        };
+
+    public static string NormalizeDeinterlace(string? mode) =>
+        mode?.Trim().ToLowerInvariant() switch
+        {
+            "on" or "yes" or "true" => "on",
+            "off" or "no" or "false" => "off",
+            _ => "auto"
+        };
+
+    public static string NormalizeMaxAdaptiveResolution(string? mode) =>
+        mode?.Trim().ToLowerInvariant() switch
+        {
+            "1080" or "1080p" or "fhd" => "1080",
+            "720" or "720p" or "hd" => "720",
+            "480" or "480p" or "sd" or "low" => "480",
+            _ => "auto"
+        };
+
     public static string NormalizeAccelerationMode(string? mode) =>
         mode?.Trim().ToLowerInvariant() switch
         {
@@ -157,6 +195,10 @@ public sealed class SubtitleOptions
         public string Model { get; set; } = string.Empty;
         public int TimeoutSeconds { get; set; } = 10;
         public string TargetLanguage { get; set; } = "简体中文";
+        /// <summary>翻译采样温度（0~1，越低越稳定）。</summary>
+        public double Temperature { get; set; } = 0.2;
+        /// <summary>翻译最大输出 token 数。</summary>
+        public int MaxTokens { get; set; } = 160;
         /// <summary>启用 SSE 流式翻译输出，首字到达即增量刷新字幕。</summary>
         public bool StreamOutput { get; set; } = true;
     }
@@ -172,6 +214,8 @@ public sealed class SubtitleOptions
         public int MaxLines { get; set; } = 2;
         public bool ClickThrough { get; set; } = true;
         public bool ShowBilingual { get; set; } = false;
+        /// <summary>录制外挂 SRT 每条字幕的停留时长（毫秒），默认 4 秒。</summary>
+        public int SrtHoldMs { get; set; } = 4000;
     }
 
     public void Normalize()
@@ -179,6 +223,7 @@ public sealed class SubtitleOptions
         if (SchemaVersion <= 0)
             SchemaVersion = CurrentSchemaVersion;
         Audio ??= new AudioOptions();
+        Video ??= new VideoOptions();
         Speech ??= new SpeechOptions();
         Translation ??= new TranslationOptions();
         Subtitle ??= new SubtitleDisplayOptions();
@@ -207,7 +252,13 @@ public sealed class SubtitleOptions
         if (string.IsNullOrWhiteSpace(Speech.CantoneseModelPath))
             Speech.CantoneseModelPath = "Models/ggml-small-cantonese.bin";
 
+        Video.HardwareDecoding = NormalizeHardwareDecoding(Video.HardwareDecoding);
+        Video.Deinterlace = NormalizeDeinterlace(Video.Deinterlace);
+        Video.MaxAdaptiveResolution = NormalizeMaxAdaptiveResolution(Video.MaxAdaptiveResolution);
+
         Translation.TimeoutSeconds = Math.Clamp(Translation.TimeoutSeconds, 2, 60);
+        Translation.Temperature = Math.Clamp(Translation.Temperature, 0, 1);
+        Translation.MaxTokens = Math.Clamp(Translation.MaxTokens, 32, 1024);
         if (string.IsNullOrWhiteSpace(Translation.TargetLanguage))
             Translation.TargetLanguage = "简体中文";
 
@@ -218,6 +269,7 @@ public sealed class SubtitleOptions
         Subtitle.MinDisplayMs = Math.Clamp(Subtitle.MinDisplayMs, 1000, 10000);
         Subtitle.MaxDisplayMs = Math.Clamp(Subtitle.MaxDisplayMs, Subtitle.MinDisplayMs, 15000);
         Subtitle.MaxLines = Math.Clamp(Subtitle.MaxLines, 1, 4);
+        Subtitle.SrtHoldMs = Math.Clamp(Subtitle.SrtHoldMs, 1000, 15000);
     }
 
     /// <summary>
@@ -233,6 +285,7 @@ public sealed class SubtitleOptions
 
         int fromVersion = cached.SchemaVersion;
         cached.Audio ??= new AudioOptions();
+        cached.Video ??= new VideoOptions();
         cached.Speech ??= new SpeechOptions();
         cached.Translation ??= new TranslationOptions();
         cached.Subtitle ??= new SubtitleDisplayOptions();

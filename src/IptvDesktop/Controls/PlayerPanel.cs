@@ -26,6 +26,7 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
     private readonly Button _btnCache = new();
     private readonly ContextMenuStrip _cacheMenu = new();
     private readonly Button _btnCaption = new();
+    private readonly Button _btnVideo = new();
     private readonly Button _btnMute = new();
     private readonly VolumeSlider _volume = new();
 
@@ -45,6 +46,7 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
     public event EventHandler? StopRequested;
     public event EventHandler? CaptionToggleRequested;
     public event EventHandler? CaptionSettingsRequested;
+    public event EventHandler? VideoSettingsRequested;
     public event EventHandler<int>? NetworkCachingChanged;
     public event EventHandler? RecordToggleRequested;
     public event EventHandler? OpenRecordingsFolderRequested;
@@ -229,6 +231,9 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
         _btnCaption.BackColor = Theme.PlayerControl;
         _btnCaption.ForeColor = Theme.PlayerText;
         _btnCaption.FlatAppearance.BorderColor = Theme.PlayerBorder;
+        _btnVideo.BackColor = Theme.PlayerControl;
+        _btnVideo.ForeColor = Theme.PlayerText;
+        _btnVideo.FlatAppearance.BorderColor = Theme.PlayerBorder;
         _btnPause.BackColor = Theme.PlayerControl;
         _btnPause.ForeColor = _isPaused ? Theme.WarningText : Theme.PlayerText;
         _btnPause.FlatAppearance.BorderColor = Theme.PlayerBorder;
@@ -272,7 +277,7 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
         };
 
         _controlLayout.Dock = DockStyle.Fill;
-        _controlLayout.ColumnCount = 10;
+        _controlLayout.ColumnCount = 11;
         _controlLayout.RowCount = 1;
         _controlLayout.BackColor = Theme.PlayerElevated;
         _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); // 0: Now playing
@@ -285,6 +290,7 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
         _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 146)); // 7: Volume slider
         _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 56));  // 8: Volume %
         _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 78));  // 9: Fullscreen
+        _controlLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 62));  // 10: Video decode
 
         _nowPlaying.Dock = DockStyle.Fill;
         _nowPlaying.ForeColor = Theme.PlayerMuted;
@@ -315,6 +321,24 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
         _btnCaption.MouseDown += (_, e) =>
         {
             if (e.Button == MouseButtons.Right) CaptionSettingsRequested?.Invoke(this, EventArgs.Empty);
+        };
+
+        _btnVideo.Text = "画面";
+        _btnVideo.Dock = DockStyle.Fill;
+        _btnVideo.FlatStyle = FlatStyle.Flat;
+        _btnVideo.BackColor = Theme.PlayerControl;
+        _btnVideo.ForeColor = Theme.PlayerText;
+        _btnVideo.Font = Theme.Font(8.5f, FontStyle.Bold);
+        _btnVideo.Cursor = Cursors.Hand;
+        _btnVideo.Margin = new Padding(4, 8, 0, 8);
+        _btnVideo.FlatAppearance.BorderColor = Theme.PlayerBorder;
+        _btnVideo.FlatAppearance.MouseOverBackColor = Theme.PlayerControlHover;
+        _btnVideo.AccessibleName = "画面硬件解码与反交错设置";
+        _epgTooltip.SetToolTip(_btnVideo, "硬件解码 / 反交错设置（纯净版同样可用）");
+        _btnVideo.Click += (_, _) => VideoSettingsRequested?.Invoke(this, EventArgs.Empty);
+        _btnVideo.MouseDown += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Right) VideoSettingsRequested?.Invoke(this, EventArgs.Empty);
         };
 
         _btnRecord.Text = "录像";
@@ -430,6 +454,7 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
         _controlLayout.Controls.Add(_volume, 7, 0);
         _controlLayout.Controls.Add(_volumeLabel, 8, 0);
         _controlLayout.Controls.Add(_btnFullscreen, 9, 0);
+        _controlLayout.Controls.Add(_btnVideo, 10, 0);
         _controlBar.Controls.Add(_controlLayout);
     }
 
@@ -480,7 +505,8 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
             (2000, "2 秒（均衡）"),
             (3000, "3 秒（默认 · 抗抖动）"),
             (5000, "5 秒（海外台/弱网）"),
-            (8000, "8 秒（极限稳流）")
+            (8000, "8 秒（极限稳流）"),
+            (12000, "12 秒（极弱网/跨国源）")
         })
         {
             var item = new ToolStripMenuItem(label) { Checked = _networkCachingMs == ms };

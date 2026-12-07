@@ -7,6 +7,8 @@ public sealed class FilterCriteria
 {
     public string Query { get; set; } = string.Empty;
     public bool IgnoreCountries { get; set; }
+    /// <summary>收藏夹模式：列出收藏夹全部内容，跳过所有筛选条件（仅保留排序与行数上限）。</summary>
+    public bool IgnoreAllFilters { get; set; }
     public HashSet<string> Countries { get; } = new(StringComparer.OrdinalIgnoreCase);
     public HashSet<string> Categories { get; } = new(StringComparer.OrdinalIgnoreCase);
     public HashSet<string> Languages { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -19,6 +21,8 @@ public sealed class FilterCriteria
     public bool OnlyOnline { get; set; }
     public bool OnlyCustomImported { get; set; }
     public bool SortByLatency { get; set; }
+    /// <summary>默认列表排序时，将已检测在线且低延迟/低卡顿惩罚的频道排在同区域前列。</summary>
+    public bool PrioritizeOnline { get; set; } = true;
 }
 
 public sealed class FilterPanel : UserControl

@@ -32,6 +32,8 @@ public sealed class TranslationWorker : IDisposable
     private volatile bool _paused;
     private volatile bool _disposed;
     private long _overwrittenCount;
+    /// <summary>已入队的最新句序号：在途请求若已落后于它，其草稿/定稿不得覆盖新句。</summary>
+    private long _latestEnqueuedSeq;
     private string? _lastErrorText;
     private long _lastErrorTick;
     private const long ErrorNotifyCooldownMs = 12_000;
@@ -68,13 +70,17 @@ public sealed class TranslationWorker : IDisposable
             AppLog.Info("[Subtitle] OldGenerationDiscarded (before Translate)");
             return;
         }
-
         bool overwritten = false;
         lock (_slotGate)
         {
-            // 若待翻译槽位里已有一句完整定稿，且新来的是更旧/同句草稿，则保留定稿不覆盖。
-            if (_pendingSlot is { IsPartial: false } existing && isPartial && utteranceSeq <= existing.UtteranceSeq)
+            // 槽位里只要排着完整定稿，任何草稿都必须让位：下一句草稿不得挤掉上一句已说完的整句。
+            // 否则该定稿既不显示，也不进字幕历史与录像 SRT。新一句定稿才允许替换旧定稿。
+            if (_pendingSlot is { IsPartial: false } && isPartial)
                 return;
+
+            // 仅真正入队的句子推进序号，避免被丢弃的草稿压掉在途草稿的流式刷新。
+            if (utteranceSeq > 0 && utteranceSeq > _latestEnqueuedSeq)
+                _latestEnqueuedSeq = utteranceSeq;
 
             if (_pendingSlot is not null)
                 overwritten = true;
@@ -95,6 +101,7 @@ public sealed class TranslationWorker : IDisposable
         CancellationTokenSource? inFlight;
         lock (_slotGate)
         {
+            _latestEnqueuedSeq = 0;
             _pendingSlot = null;
             inFlight = _inFlightCts;
         }
@@ -145,6 +152,8 @@ public sealed class TranslationWorker : IDisposable
                         streamedText =>
                         {
                             if (_paused || item.GenerationId != _getGenerationId())
+                                return;
+                            if (item.UtteranceSeq > 0 && item.UtteranceSeq < Interlocked.Read(ref _latestEnqueuedSeq))
                                 return;
                             SubtitleTranslated?.Invoke(new TranslatedSubtitle(
                                 streamedText, item.GenerationId, sw.ElapsedMilliseconds,

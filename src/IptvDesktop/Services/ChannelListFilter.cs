@@ -18,11 +18,27 @@ public static class ChannelListFilter
         FilterCriteria criteria,
         string? sortColumn,
         bool sortAscending,
-        CancellationToken token)
+        CancellationToken token,
+        Func<string, int>? stabilityPenaltyProvider = null)
     {
         var list = new List<Channel>(Math.Min(source.Count, 1024));
+        // 收藏夹模式：source 已是收藏集，忽略国家/分类/语言/状态等全部筛选，
+        // 但【搜索关键词仍然生效】——输入关键字就是在收藏夹里找台。
+        if (criteria.IgnoreAllFilters)
+        {
+            bool favHasQuery = !string.IsNullOrWhiteSpace(criteria.Query);
+            for (var i = 0; i < source.Count; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                var c = source[i];
+                if (favHasQuery && !MatchesQuery(c, criteria.Query)) continue;
+                list.Add(c);
+            }
+            return SortAndTake(list, results, criteria, sortColumn, sortAscending, token);
+        }
+
         var hasQuery = !string.IsNullOrWhiteSpace(criteria.Query);
-        // 有搜索词、收藏夹视图或只看自定义导入源时跨地区全局筛选，但仍受分类与语言约束。
+        // 有搜索词时忽略国家/地区勾选，对全部数据搜索（仍受分类与语言约束）。
         var hasCountry = !criteria.IgnoreCountries && !criteria.OnlyCustomImported && !hasQuery && criteria.Countries.Count > 0;
         var hasCategory = criteria.Categories.Count > 0;
         var hasLanguage = criteria.Languages.Count > 0;
@@ -88,23 +104,34 @@ public static class ChannelListFilter
                     continue;
             }
 
-            if (hasQuery)
-            {
-                var q = criteria.Query;
-                var hit = string.IsNullOrEmpty(c.SearchBlob)
-                    ? Contains(c.Name, q) || Contains(c.RawName, q) || Contains(c.Id, q) ||
-                      Contains(c.Country, q) || Contains(c.CountryCode, q) ||
-                      Contains(c.CategoryText, q) || Contains(c.Language, q)
-                    : c.SearchBlob.Contains(q, StringComparison.OrdinalIgnoreCase);
-                if (!hit)
-                    continue;
-            }
+            if (hasQuery && !MatchesQuery(c, criteria.Query))
+                continue;
 
             list.Add(c);
         }
 
         token.ThrowIfCancellationRequested();
+        return SortAndTake(list, results, criteria, sortColumn, sortAscending, token, stabilityPenaltyProvider);
+    }
 
+    /// <summary>关键字匹配（对全部字段或缓存的 SearchBlob），收藏夹与普通列表共用。</summary>
+    private static bool MatchesQuery(Channel c, string q) =>
+        string.IsNullOrEmpty(c.SearchBlob)
+            ? Contains(c.Name, q) || Contains(c.RawName, q) || Contains(c.Id, q) ||
+              Contains(c.Country, q) || Contains(c.CountryCode, q) ||
+              Contains(c.CategoryText, q) || Contains(c.Language, q)
+            : c.SearchBlob.Contains(q, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>对已筛出的频道套用排序与 5000 行上限。</summary>
+    private static List<Channel> SortAndTake(
+        List<Channel> list,
+        IReadOnlyDictionary<string, CheckResult> results,
+        FilterCriteria criteria,
+        string? sortColumn,
+        bool sortAscending,
+        CancellationToken token,
+        Func<string, int>? stabilityPenaltyProvider = null)
+    {
         if (sortColumn is not null)
         {
             IEnumerable<Channel> sorted = sortColumn switch
@@ -121,10 +148,12 @@ public static class ChannelListFilter
 
         if (criteria.SortByLatency)
             return list.OrderBy(c => LatencyRank(results, c))
+                .ThenBy(c => stabilityPenaltyProvider?.Invoke(c.Url) ?? 0)
                 .ThenBy(c => c.CountryRank).ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
                 .Take(MaxVisibleRows).ToList();
 
         // 默认顺序：按 CountryRank 分 5 桶填充，达到 MaxVisibleRows 后跳过剩余桶的排序。
+        var useOnlineRanking = criteria.PrioritizeOnline && (results.Count > 0 || stabilityPenaltyProvider is not null);
         var buckets = new List<Channel>[5];
         for (var i = 0; i < list.Count; i++)
         {
@@ -140,18 +169,31 @@ public static class ChannelListFilter
             if (bucket is null || bucket.Count == 0)
                 continue;
 
-            if (rank < 4)
+            bucket.Sort((a, b) =>
             {
-                bucket.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
-            }
-            else
-            {
-                bucket.Sort((a, b) =>
+                if (useOnlineRanking)
                 {
-                    var cmp = StringComparer.OrdinalIgnoreCase.Compare(a.CountryDisplay, b.CountryDisplay);
-                    return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name);
-                });
-            }
+                    var availCmp = AvailabilityRank(results, a).CompareTo(AvailabilityRank(results, b));
+                    if (availCmp != 0)
+                        return availCmp;
+                    var penA = stabilityPenaltyProvider?.Invoke(a.Url) ?? 0;
+                    var penB = stabilityPenaltyProvider?.Invoke(b.Url) ?? 0;
+                    var penCmp = penA.CompareTo(penB);
+                    if (penCmp != 0)
+                        return penCmp;
+                    var latCmp = LatencyRank(results, a).CompareTo(LatencyRank(results, b));
+                    if (latCmp != 0)
+                        return latCmp;
+                }
+
+                if (rank >= 4)
+                {
+                    var countryCmp = StringComparer.OrdinalIgnoreCase.Compare(a.CountryDisplay, b.CountryDisplay);
+                    if (countryCmp != 0)
+                        return countryCmp;
+                }
+                return StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name);
+            });
 
             var take = Math.Min(bucket.Count, MaxVisibleRows - ordered.Count);
             for (var i = 0; i < take; i++)
@@ -183,6 +225,14 @@ public static class ChannelListFilter
                 .ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
             : (comparer is null ? query.OrderByDescending(key) : query.OrderByDescending(key, comparer))
                 .ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>可用性分桶：在线(0) &lt; 未检测(1) &lt; 离线/失效(2)。</summary>
+    public static int AvailabilityRank(IReadOnlyDictionary<string, CheckResult> results, Channel channel)
+    {
+        if (!results.TryGetValue(channel.Key, out var result) || result.Status == CheckStatus.Unknown)
+            return 1;
+        return result.IsOnline ? 0 : 2;
+    }
 
     /// <summary>状态排序：在线 &lt; HTTP错误 &lt; 超时 &lt; 网络错误 &lt; 地址无效 &lt; 未检测。</summary>
     public static int StatusRank(IReadOnlyDictionary<string, CheckResult> results, Channel channel) =>

@@ -303,7 +303,8 @@ public sealed class CatalogService
         IReadOnlyList<Channel> channels,
         Channel failedChannel,
         ISet<string> triedUrls,
-        Func<Channel, CheckResult?>? resultProvider = null)
+        Func<Channel, CheckResult?>? resultProvider = null,
+        Func<string, int>? stabilityPenaltyProvider = null)
     {
         var target = NormalizeChannelMatchName(failedChannel.Name);
         if (string.IsNullOrEmpty(target))
@@ -321,6 +322,7 @@ public sealed class CatalogService
                 if (res is null || res.Status == CheckStatus.Unknown) return 1;
                 return 2;
             })
+            .ThenBy(c => stabilityPenaltyProvider?.Invoke(c.Url) ?? 0)
             .ThenBy(c => resultProvider?.Invoke(c)?.LatencyMs is > 0 and var ms ? ms : int.MaxValue)
             .FirstOrDefault();
     }

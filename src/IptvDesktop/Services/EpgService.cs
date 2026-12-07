@@ -6,7 +6,7 @@ using System.Xml.Linq;
 
 namespace IptvDesktop.Services;
 
-public sealed record EpgProgram(string Title, DateTimeOffset Start, DateTimeOffset End, string? Description);
+public sealed record EpgProgram(string Title, DateTimeOffset Start, DateTimeOffset End, string? Description, string? Category = null);
 
 /// <summary>轻量 XMLTV 读取：按频道 id 索引，给出当前/下一节目。结果进程内缓存 30 分钟。</summary>
 public sealed class EpgService
@@ -14,6 +14,7 @@ public sealed class EpgService
     private const int CacheMinutes = 30;
     private static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(CacheMinutes);
     private readonly HttpClient _http;
+    private readonly EpgApiClient? _api;
     private readonly Func<bool> _isOnline;
     private readonly Dictionary<string, (DateTimeOffset Fetched, Dictionary<string, List<EpgProgram>> Index)> _cache =
         new(StringComparer.OrdinalIgnoreCase);
@@ -21,11 +22,15 @@ public sealed class EpgService
         new(StringComparer.OrdinalIgnoreCase);
     private readonly object _cacheLock = new();
 
-    public EpgService(HttpClient http, Func<bool> isOnline)
+    public EpgService(HttpClient http, Func<bool> isOnline, EpgApiClient? api = null)
     {
         _http = http;
         _isOnline = isOnline;
+        _api = api;
     }
+
+    /// <summary>EPG API 最近一次失败原因（如服务端 502、Key 无效），供界面提示。</summary>
+    public string? ApiLastError => _api?.LastError;
 
     /// <summary>取当前与下一节目；无 EPG 地址、离线或解析失败时返回 null。</summary>
     public async Task<(EpgProgram? Current, EpgProgram? Next)> GetNowNextAsync(
@@ -50,11 +55,45 @@ public sealed class EpgService
     public async Task<IReadOnlyList<EpgProgram>> GetProgramsAsync(
         string? epgUrl, string channelId, CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(epgUrl) || string.IsNullOrWhiteSpace(channelId) || !_isOnline())
+        if (string.IsNullOrWhiteSpace(channelId) || !_isOnline())
+            return Array.Empty<EpgProgram>();
+
+        // 配置了 EPG API Key 时优先走 Flask API；未配置/401/429 时静默回退原有 XMLTV 流程。
+        if (_api is not null)
+        {
+            var response = await _api.GetAsync<EpgApiProgramsResponse>("api/epg", new Dictionary<string, string>
+            {
+                ["channel"] = channelId,
+                ["date"] = DateTime.Now.ToString("yyyy-MM-dd")
+            }, cancellationToken).ConfigureAwait(false);
+            if (response?.Items is { Count: > 0 })
+                return response.Items.Select(p => new EpgProgram(p.Title, p.Start, p.End, p.Description)).ToList();
+        }
+
+        if (string.IsNullOrWhiteSpace(epgUrl))
             return Array.Empty<EpgProgram>();
         var index = await GetIndexAsync(epgUrl, cancellationToken).ConfigureAwait(false);
         return index is not null && index.TryGetValue(channelId, out var programs)
             ? programs
+            : Array.Empty<EpgProgram>();
+    }
+
+    /// <summary>
+    /// 频道详情节目单：只从 EPG API（服务端数据库）读取，不回退 XMLTV。
+    /// 频道标识使用 channel.Key（如 CCTV10.cn@SD），与 API 的 m3u_key 一致。
+    /// </summary>
+    public async Task<IReadOnlyList<EpgProgram>> GetProgramsFromApiAsync(
+        string channelKey, CancellationToken cancellationToken = default)
+    {
+        if (_api is null || string.IsNullOrWhiteSpace(channelKey) || !_isOnline())
+            return Array.Empty<EpgProgram>();
+        var response = await _api.GetAsync<EpgApiProgramsResponse>("api/epg", new Dictionary<string, string>
+        {
+            ["channel"] = channelKey,
+            ["date"] = DateTime.Now.ToString("yyyy-MM-dd")
+        }, cancellationToken).ConfigureAwait(false);
+        return response?.Items is { Count: > 0 }
+            ? response.Items.Select(p => new EpgProgram(p.Title, p.Start, p.End, p.Description, p.Category)).ToList()
             : Array.Empty<EpgProgram>();
     }
 
@@ -153,5 +192,21 @@ public sealed class EpgService
                 offset = new TimeSpan(sign * hours, sign * minutes, 0);
         }
         return new DateTimeOffset(local, offset).ToUniversalTime();
+    }
+
+    private sealed class EpgApiProgramsResponse
+    {
+        public string Channel { get; set; } = string.Empty;
+        public string Date { get; set; } = string.Empty;
+        public List<EpgApiProgram> Items { get; set; } = new();
+    }
+
+    private sealed class EpgApiProgram
+    {
+        public string Title { get; set; } = string.Empty;
+        public DateTimeOffset Start { get; set; }
+        public DateTimeOffset End { get; set; }
+        public string? Description { get; set; }
+        public string? Category { get; set; }
     }
 }

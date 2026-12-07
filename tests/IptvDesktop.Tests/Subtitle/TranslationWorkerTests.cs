@@ -202,6 +202,42 @@ public class TranslationWorkerTests
     }
 
     [Fact]
+    public async Task TranslationWorker_NextUtterancePartial_DoesNotEvictQueuedFinal()
+    {
+        var started = new TaskCompletionSource();
+        var release = new TaskCompletionSource();
+        var outputs = new List<TranslatedSubtitle>();
+
+        var fake = new DelegateTranslator(async (text, ct) =>
+        {
+            if (text == "s5-partial")
+            {
+                started.TrySetResult();
+                await release.Task.WaitAsync(ct);
+            }
+            return $"zh:{text}";
+        });
+
+        using var worker = new TranslationWorker(fake, () => 1);
+        worker.SubtitleTranslated += s => outputs.Add(s);
+        worker.Start();
+
+        // 第5句草稿占用唯一 worker，第5句定稿随后排队，第6句草稿此时开口。
+        worker.Enqueue("s5-partial", 1, isPartial: true, utteranceSeq: 5);
+        await started.Task;
+        worker.Enqueue("s5-final", 1, isPartial: false, utteranceSeq: 5);
+        worker.Enqueue("s6-partial", 1, isPartial: true, utteranceSeq: 6);
+
+        Assert.Equal(0, worker.OverwrittenCount);
+
+        release.SetResult();
+        await Task.Delay(200);
+
+        // 第5句整句必须照常输出（进字幕历史与录像 SRT），不能被第6句草稿吞掉。
+        Assert.Equal(new[] { "zh:s5-partial", "zh:s5-final" }, outputs.Select(o => o.ChineseText).ToArray());
+    }
+
+    [Fact]
     public async Task OllamaLauncher_DetectsLocalhostAndProbesHealth()
     {
         Assert.True(IptvDesktop.Services.OllamaLauncher.IsLocalOllamaEndpoint("http://127.0.0.1:11434"));

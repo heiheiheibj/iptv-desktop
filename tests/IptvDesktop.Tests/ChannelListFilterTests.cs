@@ -235,21 +235,62 @@ public class ChannelListFilterTests
     }
 
     [Fact]
-    public void FilterAndSort_IgnoreCountries_FiltersAcrossRegionsForFavoritesWithCategoryAndLanguage()
+    public void FilterAndSort_IgnoreAllFilters_ListsEveryFavoriteRegardlessOfCriteria()
     {
         var cnFav = Channel("央视新闻", "cctv", "中国大陆", "CN", new[] { "News" }, "中文");
         var jpFav = Channel("NHK World", "nhk", "日本", "JP", new[] { "News" }, "英文");
         var jpAnime = Channel("Tokyo MX", "mx", "日本", "JP", new[] { "Animation" }, "日文");
 
-        var criteria = new FilterCriteria { IgnoreCountries = true };
-        criteria.Countries.Add("中国大陆"); // 收藏模式下即使勾选了中国大陆，也应跨地区保留其它收藏
+        // 收藏夹模式：国家/分类/语言等勾选全部失效，但搜索关键词仍生效。
+        var criteria = new FilterCriteria { IgnoreAllFilters = true, IgnoreCountries = true };
+        criteria.Countries.Add("中国大陆");
         criteria.Categories.Add("新闻");
+        criteria.Languages.Add("日文");
+        criteria.Query = "NHK"; // 关键词在收藏夹内仍然生效
 
         var result = ChannelListFilter.FilterAndSort(
             new[] { cnFav, jpFav, jpAnime },
             new Dictionary<string, CheckResult>(),
             criteria, null, true, CancellationToken.None);
 
-        Assert.Equal(new[] { "cctv", "nhk" }, result.Select(c => c.Id));
+        Assert.Equal(new[] { "nhk" }, result.Select(c => c.Id));
+
+        // 无关键词时列出全部收藏（不受国家/分类/语言勾选影响）。
+        criteria.Query = "";
+        var all = ChannelListFilter.FilterAndSort(
+            new[] { cnFav, jpFav, jpAnime },
+            new Dictionary<string, CheckResult>(),
+            criteria, null, true, CancellationToken.None);
+        Assert.Equal(new[] { "cctv", "mx", "nhk" }, all.Select(c => c.Id).OrderBy(x => x));
+    }
+
+    [Fact]
+    public void FilterAndSort_DefaultOrder_PrioritizesOnlineLowLatencyAndLowPenalty()
+    {
+        var offline = Channel("A-Offline", "off", "中国大陆", "CN");
+        var slowOnline = Channel("B-SlowOnline", "slow", "中国大陆", "CN");
+        var penalizedFast = Channel("C-StalledFast", "stalled", "中国大陆", "CN");
+        var healthyFast = Channel("D-HealthyFast", "fast", "中国大陆", "CN");
+        var uncheckedCh = Channel("E-Unchecked", "unk", "中国大陆", "CN");
+
+        var results = Results(
+            (offline, Offline(CheckStatus.Timeout)),
+            (slowOnline, Online(600)),
+            (penalizedFast, Online(80)),
+            (healthyFast, Online(120)));
+
+        var tracker = new ChannelStabilityTracker();
+        tracker.RecordFailure(penalizedFast.Url);
+
+        var sorted = ChannelListFilter.FilterAndSort(
+            new[] { offline, slowOnline, penalizedFast, healthyFast, uncheckedCh },
+            results,
+            new FilterCriteria(),
+            null,
+            true,
+            CancellationToken.None,
+            url => tracker.GetPenalty(url));
+
+        Assert.Equal(new[] { "fast", "slow", "stalled", "unk", "off" }, sorted.Select(c => c.Id));
     }
 }

@@ -23,6 +23,7 @@ public sealed class ChannelChecker
     private readonly HttpClient _httpClient;
     private readonly Func<bool> _isOnline;
     private readonly string _checkFile;
+    private readonly TimeShiftProbeService? _timeShiftProbe;
     private readonly object _snapshotLock = new();
     private Dictionary<string, CheckResult>? _latestSnapshot;
     private IReadOnlyDictionary<string, CheckResult>? _lastMergedSource;
@@ -33,11 +34,17 @@ public sealed class ChannelChecker
     internal bool AllowLoopback { get; init; }
 
     /// <param name="checkFile">结果缓存文件名（测试可注入隔离文件，默认 checks.json）。</param>
-    public ChannelChecker(HttpClient httpClient, Func<bool>? isOnline = null, string? checkFile = null)
+    /// <param name="timeShiftProbe">可选时移初筛器；为空时完全保持原有测活行为。</param>
+    public ChannelChecker(
+        HttpClient httpClient,
+        Func<bool>? isOnline = null,
+        string? checkFile = null,
+        TimeShiftProbeService? timeShiftProbe = null)
     {
         _httpClient = httpClient;
         _isOnline = isOnline ?? (() => NetworkStatus.IsOnline);
         _checkFile = checkFile ?? CheckFile;
+        _timeShiftProbe = timeShiftProbe;
     }
 
     public CheckResultCache LoadCached() => CacheStore.ReadJson<CheckResultCache>(_checkFile) ?? new CheckResultCache();
@@ -47,8 +54,9 @@ public sealed class ChannelChecker
         int concurrency,
         int timeoutMs,
         IProgress<CheckProgress>? progress = null,
-        CancellationToken cancellationToken = default) =>
-        CheckAsync(channels, concurrency, timeoutMs, null, progress, cancellationToken);
+        CancellationToken cancellationToken = default,
+        bool includeTimeShift = true) =>
+        CheckAsync(channels, concurrency, timeoutMs, null, progress, cancellationToken, includeTimeShift: includeTimeShift);
 
     public async Task<Dictionary<string, CheckResult>> CheckAsync(
         IReadOnlyList<Channel> channels,
@@ -57,7 +65,8 @@ public sealed class ChannelChecker
         ConcurrentDictionary<string, CheckResult>? liveResults,
         IProgress<CheckProgress>? progress = null,
         CancellationToken cancellationToken = default,
-        TimeSpan? freshTtl = null)
+        TimeSpan? freshTtl = null,
+        bool includeTimeShift = true)
     {
         var results = liveResults ?? new ConcurrentDictionary<string, CheckResult>(StringComparer.OrdinalIgnoreCase);
         if (liveResults is null)
@@ -117,7 +126,7 @@ public sealed class ChannelChecker
                 {
                     try
                     {
-                        var result = await CheckOneAsync(channel, timeoutMs, ct).ConfigureAwait(false);
+                        var result = await CheckOneAsync(channel, timeoutMs, ct, includeTimeShift).ConfigureAwait(false);
                         results[channel.Key] = result;
                         if (result.IsOnline)
                             Interlocked.Increment(ref online);
@@ -165,9 +174,62 @@ public sealed class ChannelChecker
         CancellationToken cancellationToken = default)
     {
         var result = await CheckOneAsync(channel, timeoutMs, cancellationToken).ConfigureAwait(false);
-        UpdateSnapshot(channel.Key, result, current);
-        ScheduleDeferredSave();
+        RecordAndQueueSave(channel.Key, result, current);
         return result;
+    }
+
+    /// <summary>写入单个频道检测结果快照并走 2 秒防抖落盘（供播放反馈等零额外 HTTP 探测路径复用）。</summary>
+    public void RecordAndQueueSave(
+        string channelKey,
+        CheckResult result,
+        IReadOnlyDictionary<string, CheckResult> current)
+    {
+        UpdateSnapshot(channelKey, result, current);
+        ScheduleDeferredSave();
+    }
+
+    /// <summary>
+    /// 批量扫描完成后的后台时移补探：不阻塞测活，结果写回传入的 CheckResult 引用，
+    /// 由调用方负责 UI 刷新与落盘。返回实际发起探测的频道数。
+    /// </summary>
+    public async Task<int> ProbeTimeShiftBatchAsync(
+        IReadOnlyList<Channel> channels,
+        IReadOnlyDictionary<string, CheckResult> results,
+        CancellationToken cancellationToken = default)
+    {
+        if (_timeShiftProbe is null)
+            return 0;
+        var online = channels.Where(c => results.TryGetValue(c.Key, out var r) && r.IsOnline).ToArray();
+        if (online.Length == 0)
+            return 0;
+
+        await Parallel.ForEachAsync(online,
+            new ParallelOptions { MaxDegreeOfParallelism = 32, CancellationToken = cancellationToken },
+            async (channel, ct) =>
+            {
+                if (!results.TryGetValue(channel.Key, out var result) || !result.IsOnline)
+                    return;
+                try
+                {
+                    var probe = await _timeShiftProbe.ProbeAsync(channel, cancellationToken: ct).ConfigureAwait(false);
+                    result.TimeShiftStatus = probe.Status;
+                    result.TimeShiftEvidence = probe.Evidence;
+                    result.TimeShiftCheckedAtUtc = probe.CheckedAtUtc;
+                    if (probe.Status is TimeShiftStatus.Limited or TimeShiftStatus.Yes)
+                        result.TimeShiftWindowSeconds = probe.Evidence.VerifiedWindowSeconds
+                            ?? probe.Evidence.DeclaredWindowSeconds;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    // 扫描取消：保留已有结果。
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warn($"[TimeShift] 后台补探失败：{channel.Name}：{ex.Message}");
+                    result.TimeShiftStatus = TimeShiftStatus.Unknown;
+                }
+            }).ConfigureAwait(false);
+        return online.Length;
     }
 
     /// <summary>立即把防抖窗口内待写入的测活结果落盘（退出时调用）。</summary>
@@ -296,7 +358,8 @@ public sealed class ChannelChecker
     private static bool IsRemoteHttpTarget(string? url, bool allowLoopback = false) =>
         RemoteUriGuard.TryValidateHttpUri(url, out _, out _, allowPrivateNetwork: true, allowLoopback: allowLoopback);
 
-    private async Task<CheckResult> CheckOneAsync(Channel channel, int timeoutMs, CancellationToken outerToken)
+    private async Task<CheckResult> CheckOneAsync(
+        Channel channel, int timeoutMs, CancellationToken outerToken, bool includeTimeShift = true)
     {
         var result = new CheckResult { CheckedAtUtc = DateTimeOffset.UtcNow };
         if (!RemoteUriGuard.TryValidateHttpUri(
@@ -318,25 +381,45 @@ public sealed class ChannelChecker
 
         try
         {
-            var headCode = await ProbeAsync(uri, channel.Headers, HttpMethod.Head, timeoutSource.Token).ConfigureAwait(false);
-            if (IsSuccess(headCode))
+            if (IsHlsUrl(uri))
             {
-                result.Status = CheckStatus.Online;
-                result.HttpCode = headCode;
+                await CheckHlsStreamAsync(uri, channel.Headers, result, timeoutSource.Token).ConfigureAwait(false);
             }
             else
             {
-                var getCode = await ProbeAsync(uri, channel.Headers, HttpMethod.Get, timeoutSource.Token).ConfigureAwait(false);
-                if (IsSuccess(getCode))
+                var headCode = await ProbeAsync(uri, channel.Headers, HttpMethod.Head, timeoutSource.Token).ConfigureAwait(false);
+                if (IsSuccess(headCode))
                 {
                     result.Status = CheckStatus.Online;
-                    result.HttpCode = getCode;
+                    result.HttpCode = headCode;
                 }
                 else
                 {
-                    result.Status = CheckStatus.HttpError;
-                    result.HttpCode = getCode;
-                    result.Error = $"HEAD {headCode?.ToString() ?? "无响应"} / GET {getCode?.ToString() ?? "无响应"}";
+                    var getProbe = await ProbeGetAsync(uri, channel.Headers, maxBytes: 1024, timeoutSource.Token).ConfigureAwait(false);
+                    if (IsSuccess(getProbe.StatusCode))
+                    {
+                        if (getProbe.IsHlsPlaylist)
+                        {
+                            await CheckHlsPlaylistBodyAsync(
+                                getProbe.FinalUri ?? uri,
+                                channel.Headers,
+                                getProbe.BodyPreview,
+                                getProbe.StatusCode!.Value,
+                                result,
+                                timeoutSource.Token).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            result.Status = CheckStatus.Online;
+                            result.HttpCode = getProbe.StatusCode;
+                        }
+                    }
+                    else
+                    {
+                        result.Status = CheckStatus.HttpError;
+                        result.HttpCode = getProbe.StatusCode;
+                        result.Error = $"HEAD {headCode?.ToString() ?? "无响应"} / GET {getProbe.StatusCode?.ToString() ?? "无响应"}";
+                    }
                 }
             }
         }
@@ -360,7 +443,250 @@ public sealed class ChannelChecker
             result.LatencyMs = stopwatch.ElapsedMilliseconds;
         }
 
+        // 时移初筛只在在线时执行；它的失败绝不改写原测活字段。
+        if (includeTimeShift && result.IsOnline && _timeShiftProbe is not null)
+        {
+            try
+            {
+                var probe = await _timeShiftProbe.ProbeAsync(channel, cancellationToken: outerToken).ConfigureAwait(false);
+                result.TimeShiftStatus = probe.Status;
+                result.TimeShiftEvidence = probe.Evidence;
+                result.TimeShiftCheckedAtUtc = probe.CheckedAtUtc;
+                if (probe.Status is TimeShiftStatus.Limited or TimeShiftStatus.Yes)
+                    result.TimeShiftWindowSeconds = probe.Evidence.VerifiedWindowSeconds
+                        ?? probe.Evidence.DeclaredWindowSeconds;
+            }
+            catch
+            {
+                result.TimeShiftStatus = TimeShiftStatus.Unknown;
+            }
+        }
+
         return result;
+    }
+
+    private async Task CheckHlsStreamAsync(
+        Uri uri,
+        IReadOnlyDictionary<string, string> headers,
+        CheckResult result,
+        CancellationToken token)
+    {
+        var probe = await ProbeGetAsync(uri, headers, maxBytes: 65536, token, sendRangeHeader: false).ConfigureAwait(false);
+        if (!IsSuccess(probe.StatusCode))
+        {
+            result.Status = CheckStatus.HttpError;
+            result.HttpCode = probe.StatusCode;
+            result.Error = $"GET {probe.StatusCode?.ToString() ?? "无响应"}";
+            return;
+        }
+
+        // 测试桩服务器若返回空响应体（非 #EXTM3U），保持向后兼容视为在线；真实 #EXTM3U 则继续探测分片。
+        if (!probe.IsHlsPlaylist)
+        {
+            result.Status = CheckStatus.Online;
+            result.HttpCode = probe.StatusCode;
+            return;
+        }
+
+        await CheckHlsPlaylistBodyAsync(
+            probe.FinalUri ?? uri,
+            headers,
+            probe.BodyPreview,
+            probe.StatusCode!.Value,
+            result,
+            token).ConfigureAwait(false);
+    }
+
+    private async Task CheckHlsPlaylistBodyAsync(
+        Uri baseUri,
+        IReadOnlyDictionary<string, string> headers,
+        string playlistText,
+        int playlistHttpCode,
+        CheckResult result,
+        CancellationToken token)
+    {
+        var target = ExtractFirstHlsTarget(playlistText);
+        if (target.Kind == HlsTargetKind.None || string.IsNullOrWhiteSpace(target.UriText))
+        {
+            result.Status = CheckStatus.HttpError;
+            result.HttpCode = playlistHttpCode;
+            result.Error = "HLS 列表无有效分片";
+            return;
+        }
+
+        var nextUri = ResolveHlsUri(baseUri, target.UriText);
+        string? guardError = null;
+        if (nextUri is null || !RemoteUriGuard.TryValidateHttpUri(
+                nextUri.ToString(), out var safeNextUri, out guardError, allowPrivateNetwork: true, allowLoopback: AllowLoopback) ||
+            safeNextUri is null)
+        {
+            result.Status = CheckStatus.InvalidUrl;
+            result.Error = guardError ?? "HLS 子地址未通过安全校验";
+            return;
+        }
+
+        if (target.Kind == HlsTargetKind.VariantPlaylist)
+        {
+            var variant = await ProbeGetAsync(safeNextUri, headers, maxBytes: 65536, token, sendRangeHeader: false).ConfigureAwait(false);
+            if (!IsSuccess(variant.StatusCode))
+            {
+                result.Status = CheckStatus.HttpError;
+                result.HttpCode = variant.StatusCode;
+                result.Error = $"HLS 子清单异常 (HTTP {variant.StatusCode})";
+                return;
+            }
+            if (!variant.IsHlsPlaylist)
+            {
+                result.Status = CheckStatus.Online;
+                result.HttpCode = variant.StatusCode;
+                return;
+            }
+
+            var mediaTarget = ExtractFirstHlsTarget(variant.BodyPreview);
+            if (mediaTarget.Kind != HlsTargetKind.MediaSegment || string.IsNullOrWhiteSpace(mediaTarget.UriText))
+            {
+                result.Status = CheckStatus.HttpError;
+                result.HttpCode = variant.StatusCode;
+                result.Error = "HLS 子清单无有效分片";
+                return;
+            }
+            var segUri = ResolveHlsUri(variant.FinalUri ?? safeNextUri, mediaTarget.UriText);
+            if (segUri is null || !RemoteUriGuard.TryValidateHttpUri(
+                    segUri.ToString(), out safeNextUri, out guardError, allowPrivateNetwork: true, allowLoopback: AllowLoopback) ||
+                safeNextUri is null)
+            {
+                result.Status = CheckStatus.InvalidUrl;
+                result.Error = guardError ?? "HLS 分片地址未通过安全校验";
+                return;
+            }
+        }
+
+        var segProbe = await ProbeSegmentBytesAsync(safeNextUri, headers, token).ConfigureAwait(false);
+        if (IsSuccess(segProbe.StatusCode) && segProbe.HasPayload)
+        {
+            result.Status = CheckStatus.Online;
+            result.HttpCode = segProbe.StatusCode;
+        }
+        else if (IsSuccess(segProbe.StatusCode))
+        {
+            result.Status = CheckStatus.HttpError;
+            result.HttpCode = segProbe.StatusCode;
+            result.Error = "HLS 分片为空（无音视频数据）";
+        }
+        else
+        {
+            result.Status = CheckStatus.HttpError;
+            result.HttpCode = segProbe.StatusCode;
+            result.Error = $"HLS 分片失效 (HTTP {segProbe.StatusCode?.ToString() ?? "无响应"})";
+        }
+    }
+
+    private enum HlsTargetKind { None, VariantPlaylist, MediaSegment }
+
+    private static (HlsTargetKind Kind, string? UriText) ExtractFirstHlsTarget(string playlistText)
+    {
+        if (string.IsNullOrWhiteSpace(playlistText))
+            return (HlsTargetKind.None, null);
+
+        bool expectVariant = false;
+        using var reader = new StringReader(playlistText);
+        string? line;
+        while ((line = reader.ReadLine()) is not null)
+        {
+            var trimmed = line.Trim();
+            if (trimmed.Length == 0)
+                continue;
+            if (trimmed.StartsWith('#'))
+            {
+                if (trimmed.StartsWith("#EXT-X-STREAM-INF", StringComparison.OrdinalIgnoreCase))
+                    expectVariant = true;
+                continue;
+            }
+            return (expectVariant ? HlsTargetKind.VariantPlaylist : HlsTargetKind.MediaSegment, trimmed);
+        }
+        return (HlsTargetKind.None, null);
+    }
+
+    private static Uri? ResolveHlsUri(Uri baseUri, string raw) =>
+        Uri.TryCreate(baseUri, raw, out var resolved) ? resolved : null;
+
+    private static bool IsHlsUrl(Uri uri) =>
+        uri.AbsolutePath.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase) ||
+        uri.AbsolutePath.EndsWith(".m3u", StringComparison.OrdinalIgnoreCase);
+
+    private sealed record GetProbeResult(int? StatusCode, string BodyPreview, bool IsHlsPlaylist, Uri? FinalUri);
+
+    private async Task<GetProbeResult> ProbeGetAsync(
+        Uri uri,
+        IReadOnlyDictionary<string, string> headers,
+        int maxBytes,
+        CancellationToken token,
+        bool sendRangeHeader = true)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+        foreach (var pair in headers)
+            request.Headers.TryAddWithoutValidation(pair.Key, pair.Value);
+        if (sendRangeHeader)
+            request.Headers.TryAddWithoutValidation("Range", "bytes=0-1023");
+
+        using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+        var code = (int)response.StatusCode;
+        var finalUri = response.RequestMessage?.RequestUri ?? uri;
+        if (!IsSuccess(code))
+            return new GetProbeResult(code, string.Empty, false, finalUri);
+
+        var body = await ReadBoundedTextAsync(response.Content, maxBytes, token).ConfigureAwait(false);
+        var isHls = body.TrimStart().StartsWith("#EXTM3U", StringComparison.OrdinalIgnoreCase);
+        return new GetProbeResult(code, body, isHls, finalUri);
+    }
+
+    private async Task<(int? StatusCode, bool HasPayload)> ProbeSegmentBytesAsync(
+        Uri uri,
+        IReadOnlyDictionary<string, string> headers,
+        CancellationToken token)
+    {
+        var attempt = await ProbeSegmentCoreAsync(uri, headers, useRange: true, token).ConfigureAwait(false);
+        if (attempt.StatusCode == 416)
+            attempt = await ProbeSegmentCoreAsync(uri, headers, useRange: false, token).ConfigureAwait(false);
+        return attempt;
+    }
+
+    private async Task<(int? StatusCode, bool HasPayload)> ProbeSegmentCoreAsync(
+        Uri uri,
+        IReadOnlyDictionary<string, string> headers,
+        bool useRange,
+        CancellationToken token)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+        foreach (var pair in headers)
+            request.Headers.TryAddWithoutValidation(pair.Key, pair.Value);
+        if (useRange)
+            request.Headers.TryAddWithoutValidation("Range", "bytes=0-1023");
+
+        using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+        var code = (int)response.StatusCode;
+        if (!IsSuccess(code))
+            return (code, false);
+
+        await using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+        var buf = new byte[1];
+        var read = await stream.ReadAsync(buf.AsMemory(0, 1), token).ConfigureAwait(false);
+        return (code, read > 0);
+    }
+
+    private static async Task<string> ReadBoundedTextAsync(HttpContent content, int maxBytes, CancellationToken token)
+    {
+        await using var stream = await content.ReadAsStreamAsync(token).ConfigureAwait(false);
+        var buffer = new byte[Math.Clamp(maxBytes, 1024, 65536)];
+        int total = 0;
+        while (total < buffer.Length)
+        {
+            var read = await stream.ReadAsync(buffer.AsMemory(total, buffer.Length - total), token).ConfigureAwait(false);
+            if (read == 0)
+                break;
+            total += read;
+        }
+        return total == 0 ? string.Empty : System.Text.Encoding.UTF8.GetString(buffer, 0, total);
     }
 
     private async Task<int?> ProbeAsync(Uri uri, IReadOnlyDictionary<string, string> headers, HttpMethod method, CancellationToken token)

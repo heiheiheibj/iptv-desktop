@@ -57,7 +57,7 @@ if ($Variant -in @('All', 'Subtitle')) {
         if (Test-Path $dir) { & cmd.exe /c "rd /s /q `"$dir`"" }
     }
 }
-if ($Variant -eq 'Full' -and (Test-Path $fullOut)) { & cmd.exe /c "rd /s /q `"$fullOut`"" }
+if ($Variant -in @('All', 'Full') -and (Test-Path $fullOut)) { & cmd.exe /c "rd /s /q `"$fullOut`"" }
 
 Write-Host 'Publishing self-contained single-file app to stage...'
 & dotnet publish $project -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o $stage
@@ -219,7 +219,7 @@ IPTV 播放器 — 日语 / 韩语 / 粤语字幕扩展模型包
     }
 }
 
-if ($Variant -eq 'Full') {
+if ($Variant -in @('All', 'Full')) {
     Write-Host "Creating Full Subtitle & Translation (en/ja/ko) edition -> $fullOut"
     Copy-SubtitleBundle -TargetDir $fullOut -IncludeMultilingual $true
 }
@@ -240,6 +240,11 @@ foreach ($lightSub in @('themes', 'Resources')) {
     if (Test-Path $srcSub) {
         Copy-Item $srcSub (Join-Path $patchStage $lightSub) -Recurse -Force
     }
+}
+# 配置模板随补丁下发（用户实际配置在 LocalAppData，不会被覆盖）。
+$patchConfigSrc = Join-Path $root 'Config'
+if (Test-Path $patchConfigSrc) {
+    Copy-Item $patchConfigSrc (Join-Path $patchStage 'Config') -Recurse -Force
 }
 [System.IO.Compression.ZipFile]::CreateFromDirectory(
     $patchStage,

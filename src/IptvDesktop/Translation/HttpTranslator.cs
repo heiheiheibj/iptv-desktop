@@ -185,8 +185,8 @@ public sealed class HttpTranslator : ITranslator, IDisposable
         var payload = new ChatCompletionRequest
         {
             Model = _options.Model.Trim(),
-            Temperature = 0.2,
-            MaxTokens = 160,
+            Temperature = Math.Clamp(_options.Temperature, 0, 1),
+            MaxTokens = Math.Clamp(_options.MaxTokens, 32, 1024),
             Stream = useStream ? true : null,
             KeepAlive = IsLocalhostUrl(endpoint) ? "15m" : null,
             Messages = new[]

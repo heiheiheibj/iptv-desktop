@@ -181,6 +181,126 @@ public class ChannelCheckerTests : IDisposable
         Assert.Equal(0, handler.Calls);
     }
 
+    [Fact]
+    public async Task CheckAsync_WithoutTimeShift_IsNotBlockedBySlowProbe()
+    {
+        using var probeHttp = new HttpClient(new SlowProbeHandler());
+        var cacheFile = Path.Combine(Path.GetTempPath(), $"ts-bg-{Guid.NewGuid():N}.json");
+        var cache = new TimeShiftCache(cacheFile);
+        var settings = new AppSettings();
+        using var probe = new TimeShiftProbeService(probeHttp, cache, settings) { AllowLoopback = true };
+        using var http = new HttpClient(new CountingHandler());
+        var checker = new ChannelChecker(http, checkFile: _checkFile, timeShiftProbe: probe) { AllowLoopback = true };
+        var channel = new Channel { Id = "bg", Name = "bg", Url = "https://cdn.example.com/live.m3u8" };
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var results = await checker.CheckAsync(new[] { channel }, 1, 1000, includeTimeShift: false);
+        sw.Stop();
+
+        Assert.Equal(CheckStatus.Online, results["bg"].Status);
+        Assert.Equal(TimeShiftStatus.Unknown, results["bg"].TimeShiftStatus);
+        Assert.True(sw.ElapsedMilliseconds < 1500, $"测活被时移探测阻塞：{sw.ElapsedMilliseconds}ms");
+        try { File.Delete(cacheFile); } catch { }
+    }
+
+    [Fact]
+    public async Task CheckAsync_M3u8With404Segment_MarksHttpErrorInsteadOfFalseOnline()
+    {
+        var handler = new RouteHandler(req =>
+        {
+            if (req.RequestUri!.AbsolutePath.EndsWith("live.m3u8", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg0.ts\n")
+                };
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        using var http = new HttpClient(handler);
+        var checker = new ChannelChecker(http, checkFile: _checkFile) { AllowLoopback = true };
+        var channel = new Channel { Id = "broken-hls", Url = "https://cdn.example.com/live/live.m3u8" };
+
+        var results = await checker.CheckAsync(new[] { channel }, 1, 3000);
+
+        Assert.Equal(CheckStatus.HttpError, results["broken-hls"].Status);
+        Assert.Equal(404, results["broken-hls"].HttpCode);
+        Assert.Contains("分片失效", results["broken-hls"].Error);
+    }
+
+    [Fact]
+    public async Task CheckAsync_MasterM3u8WithValidVariantAndSegment_MarksOnline()
+    {
+        var handler = new RouteHandler(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path == "/master.m3u8")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nhd/index.m3u8\n")
+                };
+            }
+            if (path == "/hd/index.m3u8")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("#EXTM3U\n#EXTINF:4.0,\nseg1.ts\n")
+                };
+            }
+            if (path == "/hd/seg1.ts")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(new byte[] { 0x47, 0x40, 0x00, 0x10 })
+                };
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        using var http = new HttpClient(handler);
+        var checker = new ChannelChecker(http, checkFile: _checkFile) { AllowLoopback = true };
+        var channel = new Channel { Id = "good-hls", Url = "https://cdn.example.com/master.m3u8" };
+
+        var results = await checker.CheckAsync(new[] { channel }, 1, 3000);
+
+        Assert.Equal(CheckStatus.Online, results["good-hls"].Status);
+        Assert.Equal(200, results["good-hls"].HttpCode);
+    }
+
+    [Fact]
+    public async Task CheckAsync_M3u8PointingToLoopbackSegment_BlockedBySsrfGuard()
+    {
+        var handler = new RouteHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("#EXTM3U\n#EXTINF:4.0,\nhttp://127.0.0.1:8080/internal.ts\n")
+        });
+        using var http = new HttpClient(handler);
+        var checker = new ChannelChecker(http, checkFile: _checkFile) { AllowLoopback = false };
+        var channel = new Channel { Id = "ssrf-hls", Url = "https://cdn.example.com/live.m3u8" };
+
+        var results = await checker.CheckAsync(new[] { channel }, 1, 3000);
+
+        Assert.Equal(CheckStatus.InvalidUrl, results["ssrf-hls"].Status);
+    }
+
+    private sealed class RouteHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(responder(request));
+    }
+
+    private sealed class SlowProbeHandler : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            await Task.Delay(3000, cancellationToken);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("#EXTM3U\n#EXTINF:60,\nseg.ts\n")
+            };
+        }
+    }
+
     private sealed class CountingHandler : HttpMessageHandler
     {
         public int Calls { get; private set; }

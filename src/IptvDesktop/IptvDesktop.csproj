@@ -7,9 +7,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWindowsForms>true</UseWindowsForms>
     <LangVersion>12</LangVersion>
-    <Version>1.12.6</Version>
-    <FileVersion>1.12.6</FileVersion>
-    <AssemblyVersion>1.12.6</AssemblyVersion>
+    <Version>1.12.9</Version>
+    <FileVersion>1.12.9</FileVersion>
+    <AssemblyVersion>1.12.9</AssemblyVersion>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>true</SelfContained>

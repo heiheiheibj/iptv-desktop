@@ -23,7 +23,13 @@ public partial class MainForm : Form
     private readonly ScheduledRecordStore _scheduledStore = new();
     private readonly System.Windows.Forms.Timer _scheduleTimer = new() { Interval = 1000 };
     private readonly HttpClient _httpClient = CatalogService.CreateHttpClient();
+    // EPG API 地址来自用户配置（可信源），且域名可能解析到 127/8 段公网地址，
+    // 不能走防 SSRF 的 guarded handler，否则会被误判为回环地址而拒绝连接。
+    private readonly HttpClient _epgApiHttpClient = new() { Timeout = TimeSpan.FromSeconds(30) };
     private readonly EpgService _epg;
+    private readonly EpgApiClient _epgApi;
+    private readonly TimeShiftProbeService? _timeShiftProbe;
+    private readonly ChannelStabilityTracker _stabilityTracker = new();
     private readonly List<Channel> _view = new();
     private readonly UiThreadWatchdog _watchdog;
 
@@ -35,6 +41,8 @@ public partial class MainForm : Form
 
     private PlayerService? _player;
     private Channel? _currentChannel;
+    private Channel? _connectingChannel;
+    private Stopwatch? _playConnectWatch;
     private CancellationTokenSource? _epgCts;
     private CancellationTokenSource? _filterCts;
     private long _filterGeneration;
@@ -62,15 +70,22 @@ public partial class MainForm : Form
         InitializeComponent();
         KeyPreview = true;
 
-        _epg = new EpgService(_httpClient, () => NetworkStatus.IsOnline);
+        _epgApi = new EpgApiClient(_epgApiHttpClient, () => NetworkStatus.IsOnline, AppSettingsStore.Load);
+        _epg = new EpgService(_httpClient, () => NetworkStatus.IsOnline, _epgApi);
         _catalogController = new CatalogController(
             new CatalogService(_httpClient),
             () => IsDisposed,
             (text, severity, isBackground) => SetStatus(text, severity, isBackground));
+        var startupSettings = AppSettingsStore.Load();
+        if (startupSettings.TimeShiftProbeEnabled)
+            _timeShiftProbe = new TimeShiftProbeService(null, new TimeShiftCache(), startupSettings);
         _checkController = new CheckController(
-            new ChannelChecker(_httpClient),
+            new ChannelChecker(_httpClient, timeShiftProbe: _timeShiftProbe),
             () => IsDisposed,
-            (text, severity, isBackground) => SetStatus(text, severity, isBackground));
+            (text, severity, isBackground) => SetStatus(text, severity, isBackground),
+            work => InvokeRequired
+                ? (Task)Invoke(work)
+                : work());
         _captionController = new CaptionController(
             this,
             _playerPanel,
@@ -79,6 +94,9 @@ public partial class MainForm : Form
             this,
             _playerPanel,
             (text, severity, isBackground) => SetStatus(text, severity, isBackground));
+        _recordingController.SetSubtitleHoldMs(_captionController.Options.Subtitle.SrtHoldMs);
+        _captionController.OptionsSaved += options =>
+            _recordingController.SetSubtitleHoldMs(options.Subtitle.SrtHoldMs);
         _fullscreen = new FullscreenController(this, _outer, _content, _header, _playerPanel)
         {
             SwitchChannelRequested = SwitchChannel,
@@ -128,6 +146,7 @@ public partial class MainForm : Form
         _grid.ChannelActivated += (_, channel) => _ = PlayChannelAsync(channel);
         _grid.ScheduledRecordRequested += (_, channel) => CreateScheduledRecording(channel);
         _grid.ChannelDetailsRequested += (_, channel) => ShowChannelDetails(channel);
+        _grid.EpgGuideRequested += (_, channel) => ShowEpgGuide(channel);
         _grid.ShowAllRequested += (_, _) =>
         {
             _onlyFavorites = false;
@@ -149,6 +168,8 @@ public partial class MainForm : Form
         _playerPanel.CaptionToggleRequested += (_, _) => _ = _captionController.ToggleAsync(_player);
         _playerPanel.CaptionSettingsRequested += (_, _) =>
             _captionController.ShowContextMenu(_player, Cursor.Position);
+        _playerPanel.VideoSettingsRequested += (_, _) =>
+            _captionController.ShowVideoContextMenu(_player, Cursor.Position);
         _playerPanel.RecordToggleRequested += (_, _) =>
             _recordingController.Toggle(_currentChannel, _player?.NetworkCachingMs ?? PlayerService.DefaultNetworkCachingMs);
         _playerPanel.OpenRecordingsFolderRequested += (_, _) => _recordingController.OpenRecordingsFolder();
@@ -183,12 +204,40 @@ public partial class MainForm : Form
                 _player.NetworkCachingMs = ms;
             AppSettingsStore.Update(s => s.NetworkCachingMs = ms);
             var sec = Math.Round(ms / 1000.0, 1);
-            SetStatus($"直播流提前缓冲已设为 {sec:0.#} 秒（下次换台或重播生效）");
-            _playerPanel.ShowOsd($"直播缓冲：{sec:0.#} 秒（下次换台生效）", 2600);
+            if (_player is { IsReady: true } && _currentChannel is not null && _isChannelActive && !_recordingController.IsRecording)
+            {
+                _ = _player.ReloadCurrentChannelAsync();
+                SetStatus($"直播流提前缓冲已设为 {sec:0.#} 秒（已立即重载当前频道生效）");
+                _playerPanel.ShowOsd($"直播缓冲：{sec:0.#} 秒（已立即生效）", 2600);
+            }
+            else
+            {
+                SetStatus($"直播流提前缓冲已设为 {sec:0.#} 秒（下次换台或重播生效）");
+                _playerPanel.ShowOsd($"直播缓冲：{sec:0.#} 秒（下次换台生效）", 2600);
+            }
         };
 
         _btnRefresh.Click += (_, _) => _ = LoadCatalogAsync(forceRefresh: true);
-        _btnCheck.Click += (_, _) => _ = StartCheckAsync(forceAll: (ModifierKeys & Keys.Shift) != 0);
+        _btnCheck.Click += (_, _) =>
+        {
+            // Shift+点击直接强制全量；普通点击若有 6 小时内结果，先询问是否强制重测。
+            if ((ModifierKeys & Keys.Shift) != 0)
+            {
+                _ = StartCheckAsync(forceAll: true);
+                return;
+            }
+            if (HasFreshCheckResults())
+            {
+                bool force = MessageBox.Show(this,
+                    "最近 6 小时内已经测过频道。\n是否强制重新检测全部频道？\n（选“否”则本次不测）",
+                    "开始测活", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+                    MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+                if (!force) return; // 「否」= 算了，本次不测
+                _ = StartCheckAsync(forceAll: true);
+                return;
+            }
+            _ = StartCheckAsync(forceAll: false);
+        };
         _btnStop.Click += (_, _) => _checkController.StopScan();
         _btnSummary.Click += (_, _) => ShowSummary();
         _btnTheme.Click += (_, _) => ShowThemeMenu();
@@ -654,6 +703,27 @@ public partial class MainForm : Form
             if (InvokeRequired) BeginInvoke(() => HandlePlaybackStatus(info));
             else HandlePlaybackStatus(info);
         };
+        player.PlaybackStarted += (_, _) =>
+        {
+            void OnStarted()
+            {
+                if (IsDisposed || _currentChannel is not { } ch)
+                    return;
+                _stabilityTracker.RecordSuccess(ch.Url);
+                long? connectMs = null;
+                if (_playConnectWatch is { } watch && ReferenceEquals(_connectingChannel, ch))
+                {
+                    watch.Stop();
+                    connectMs = watch.ElapsedMilliseconds;
+                    _playConnectWatch = null;
+                    _connectingChannel = null;
+                }
+                _checkController.RecordPlaybackOutcome(ch, CheckStatus.Online, connectMs);
+                _grid.InvalidateStatusColumns();
+            }
+            if (InvokeRequired) BeginInvoke(OnStarted);
+            else OnStarted();
+        };
         player.PauseChanged += (_, paused) =>
         {
             void UpdatePause()
@@ -665,6 +735,15 @@ public partial class MainForm : Form
             else UpdatePause();
         };
         player.ChannelSwitching += (_, _) => _captionController.OnChannelSwitching();
+        player.VideoPipelineRebuilt += (_, _) =>
+        {
+            void Rebind()
+            {
+                _captionController.OnPlayerPipelineRebuilt(_player);
+            }
+            if (InvokeRequired) BeginInvoke(Rebind);
+            else Rebind();
+        };
         player.AudioFallbackNotice += (_, message) =>
         {
             void Notify()
@@ -711,6 +790,17 @@ public partial class MainForm : Form
 
     protected override void OnKeyDown(KeyEventArgs e)
     {
+        if (e.Control && e.Shift && e.KeyCode == Keys.E)
+        {
+            using var dialog = new EpgSettingsDialog();
+            if (dialog.ShowDialog(this) == DialogResult.OK)
+            {
+                _epgApi.ResetAuthState();
+                SetStatus("EPG 与时移设置已保存（时移参数在下次启动时生效）");
+            }
+            e.Handled = true;
+            return;
+        }
         if (_fullscreen.HandleFormKeyDown(e, _player is { IsReady: true }))
             return;
         base.OnKeyDown(e);
@@ -829,12 +919,17 @@ public partial class MainForm : Form
 
         if (activeTasks.Length == 0)
         {
+            _timeShiftProbe?.Dispose();
             _httpClient.Dispose();
         }
         else
         {
             _ = Task.WhenAny(Task.WhenAll(activeTasks), Task.Delay(500))
-                .ContinueWith(_ => _httpClient.Dispose(), TaskScheduler.Default);
+                .ContinueWith(_ =>
+                {
+                    _timeShiftProbe?.Dispose();
+                    _httpClient.Dispose();
+                }, TaskScheduler.Default);
         }
 
         base.OnFormClosing(e);
@@ -906,6 +1001,10 @@ public partial class MainForm : Form
         SetStatus("网络已恢复，可点击「更新片源」同步最新频道。");
     }
 
+    /// <summary>是否存在 6 小时内检测过的频道（用于「是否强制重测」询问）。</summary>
+    private bool HasFreshCheckResults() =>
+        _checkController.Results.Values.Any(r => r.IsFresh(Services.ChannelChecker.FreshTtl));
+
     private Task StartCheckAsync(bool forceAll = false) =>
         _checkController.StartScanAsync(
             _catalogController.CurrentCatalog,
@@ -929,8 +1028,10 @@ public partial class MainForm : Form
             return;
 
         var criteria = _filterPanel.GetCriteria();
+        // 收藏夹：列出全部收藏内容，不受国家/分类/语言/状态/搜索等任何条件影响。
+        criteria.IgnoreAllFilters = _onlyFavorites;
         criteria.IgnoreCountries = _onlyFavorites;
-        criteria.OnlyCustomImported = _onlyCustomImported;
+        criteria.OnlyCustomImported = _onlyFavorites ? false : _onlyCustomImported;
         var filterIds = _onlyFavorites
             ? new HashSet<string>(_favorites.Ids, StringComparer.OrdinalIgnoreCase)
             : _onlyRecent
@@ -954,7 +1055,14 @@ public partial class MainForm : Form
             var (filtered, elapsedMs) = await Task.Run(() =>
             {
                 var sw = Stopwatch.StartNew();
-                var list = ChannelListFilter.FilterAndSort(channelsSnapshot, resultsSnapshot, criteria, sortCol, sortAsc, token);
+                var list = ChannelListFilter.FilterAndSort(
+                    channelsSnapshot,
+                    resultsSnapshot,
+                    criteria,
+                    sortCol,
+                    sortAsc,
+                    token,
+                    url => _stabilityTracker.GetPenalty(url));
                 sw.Stop();
                 return (list, sw.ElapsedMilliseconds);
             }, token);
@@ -1000,24 +1108,6 @@ public partial class MainForm : Form
             _failedUrlsForChannel.Clear();
         if (!string.IsNullOrWhiteSpace(channel.Url))
             _failedUrlsForChannel.Add(channel.Url);
-        _checkController.RefreshSingleChannel(
-            channel,
-            (int)_numericTimeout.Value * 1000,
-            _btnCheck.Enabled,
-            (ch, result) =>
-            {
-                if (IsDisposed || !IsHandleCreated)
-                    return;
-                BeginInvoke(() =>
-                {
-                    if (IsDisposed)
-                        return;
-                    _checkController.UpdateSingleResult(ch, result);
-                    _grid.InvalidateStatusColumns();
-                    if (_filterPanel.GetCriteria().StatusFilter != "全部")
-                        _ = ApplyFilterAsync();
-                });
-            });
 
         if (_player is null || !_player.IsReady)
         {
@@ -1029,6 +1119,8 @@ public partial class MainForm : Form
             if (_recordingController.IsRecording && !string.Equals(_currentChannel?.Key, channel.Key, StringComparison.Ordinal))
                 _recordingController.Stop(silentIfIdle: true);
             _currentChannel = channel;
+            _connectingChannel = channel;
+            _playConnectWatch = Stopwatch.StartNew();
             _lastChannelKey = channel.Key;
             _history.Add(channel.Key, channel.Name);
             _hasPlaybackFault = false;
@@ -1159,6 +1251,12 @@ public partial class MainForm : Form
         dialog.ShowDialog(this);
     }
 
+    private void ShowEpgGuide(Channel channel)
+    {
+        using var dialog = new EpgGuideDialog(channel, _epg);
+        dialog.ShowDialog(this);
+    }
+
     private void ShowSummary()
     {
         var catalog = _catalogController.CurrentCatalog;
@@ -1190,6 +1288,9 @@ public partial class MainForm : Form
 
         if (info.IsFault)
         {
+            if (info.State == PlaybackHealthState.Stalled && _currentChannel is { } stalledCh)
+                _stabilityTracker.RecordStall(stalledCh.Url);
+
             var severity = info.IsFatal ? AppStatusSeverity.Error : AppStatusSeverity.Warning;
             var prefix = info.IsFatal ? "✕ " : "⚠ ";
             SetStatus($"{prefix}{info.Message}", severity);
@@ -1197,7 +1298,21 @@ public partial class MainForm : Form
             if (info.State == PlaybackHealthState.Error)
                 _playerPanel.ShowStatus(info.Message);
             if (info.IsFatal)
+            {
+                if (_currentChannel is { } failedCh)
+                {
+                    _stabilityTracker.RecordFailure(failedCh.Url);
+                    if (_playConnectWatch is { IsRunning: true } && ReferenceEquals(_connectingChannel, failedCh))
+                    {
+                        _playConnectWatch.Stop();
+                        _playConnectWatch = null;
+                        _connectingChannel = null;
+                        _checkController.RecordPlaybackOutcome(failedCh, CheckStatus.NetworkError, error: info.Message);
+                        _grid.InvalidateStatusColumns();
+                    }
+                }
                 _ = TryAutoFailoverAsync();
+            }
         }
         else
         {
@@ -1216,6 +1331,18 @@ public partial class MainForm : Form
 
     private void ShowPlayerError(string message)
     {
+        if (_currentChannel is { } failedCh)
+        {
+            _stabilityTracker.RecordFailure(failedCh.Url);
+            if (_playConnectWatch is { IsRunning: true } && ReferenceEquals(_connectingChannel, failedCh))
+            {
+                _playConnectWatch.Stop();
+                _playConnectWatch = null;
+                _connectingChannel = null;
+                _checkController.RecordPlaybackOutcome(failedCh, CheckStatus.NetworkError, error: message);
+                _grid.InvalidateStatusColumns();
+            }
+        }
         _hasPlaybackFault = true;
         _playerPanel.SetPlaybackFault(message, isFatal: true);
         _playerPanel.ShowStatus(message);
@@ -1238,7 +1365,8 @@ public partial class MainForm : Form
             channels,
             _currentChannel,
             _failedUrlsForChannel,
-            _checkController.TryGetResult);
+            _checkController.TryGetResult,
+            url => _stabilityTracker.GetPenalty(url));
         if (alt is null)
             return;
 

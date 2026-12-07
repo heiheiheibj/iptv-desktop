@@ -40,6 +40,7 @@ public sealed class ChannelGrid : DataGridView
     public event EventHandler<Channel>? FavoriteToggleRequested;
     public event EventHandler<Channel>? ScheduledRecordRequested;
     public event EventHandler<Channel>? ChannelDetailsRequested;
+    public event EventHandler<Channel>? EpgGuideRequested;
 
     protected override bool ShowFocusCues => true;
 
@@ -137,6 +138,11 @@ public sealed class ChannelGrid : DataGridView
         {
             if (CurrentChannel() is { } ch)
                 ChannelDetailsRequested?.Invoke(this, ch);
+        });
+        _menu.Items.Add("节目单…", null, (_, _) =>
+        {
+            if (CurrentChannel() is { } ch)
+                EpgGuideRequested?.Invoke(this, ch);
         });
         _menu.Items.Add("复制播放地址", null, (_, _) => CopyCurrent("url"));
         _menu.Items.Add("复制频道名称", null, (_, _) => CopyCurrent("name"));
