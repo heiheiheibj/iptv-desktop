@@ -59,8 +59,8 @@ if ($Variant -in @('All', 'Subtitle')) {
 }
 if ($Variant -in @('All', 'Full') -and (Test-Path $fullOut)) { & cmd.exe /c "rd /s /q `"$fullOut`"" }
 
-Write-Host 'Publishing self-contained single-file app to stage...'
-& dotnet publish $project -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o $stage
+Write-Host 'Publishing self-contained multi-file app to stage (runtime DLLs as separate files for small DLL-only patches)...'
+& dotnet publish $project -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -p:IncludeNativeLibrariesForSelfExtract=false -o $stage
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed: $LASTEXITCODE" }
 
 # 剥离 stage 里的 Models/runtimes/Config，保证 stage 是纯粹基座
@@ -224,8 +224,9 @@ if ($Variant -in @('All', 'Full')) {
     Copy-SubtitleBundle -TargetDir $fullOut -IncludeMultilingual $true
 }
 
-# 生成轻量级增量更新包（仅主程序 IptvDesktop.exe + 主题/资源配置，不含 VLC/Models/台标种子），
-# 供已安装任意版本的用户通过内置更新器一键小包升级。
+# 生成轻量级增量更新包：只含应用代码 IptvDesktop.dll + 依赖/运行时清单 + 主题/资源/配置。
+# 运行库 DLL（System.*.dll / coreclr.dll 等）已在完整版目录中，补丁不再重复下发（体积从 ~126MB 降到 ~1MB）。
+# 前提：用户已安装多文件版（v1.13.0+）；单文件版用户需重装完整包一次，不再做形态迁移。
 [xml]$csprojXml = Get-Content $project
 $appVersion = ($csprojXml.Project.PropertyGroup | ForEach-Object { $_.Version } | Where-Object { $_ } | Select-Object -First 1)
 if ([string]::IsNullOrWhiteSpace($appVersion)) { $appVersion = '1.0.0' }
@@ -234,7 +235,14 @@ $patchStage = Join-Path $publishRoot '_patch_stage'
 if (Test-Path $patchStage) { & cmd.exe /c "rd /s /q `"$patchStage`"" }
 if (Test-Path $patchZip) { Remove-Item $patchZip -Force }
 New-Item -ItemType Directory -Force -Path $patchStage | Out-Null
-Copy-Item (Join-Path $stage 'IptvDesktop.exe') $patchStage -Force
+foreach ($lightFile in @('IptvDesktop.dll', 'IptvDesktop.deps.json', 'IptvDesktop.runtimeconfig.json')) {
+    $srcFile = Join-Path $stage $lightFile
+    if (Test-Path $srcFile) {
+        Copy-Item $srcFile (Join-Path $patchStage $lightFile) -Force
+    } else {
+        throw "缺少补丁必需文件：$srcFile"
+    }
+}
 foreach ($lightSub in @('themes', 'Resources')) {
     $srcSub = Join-Path $stage $lightSub
     if (Test-Path $srcSub) {

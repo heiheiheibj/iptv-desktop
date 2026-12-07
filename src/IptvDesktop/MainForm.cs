@@ -218,26 +218,8 @@ public partial class MainForm : Form
         };
 
         _btnRefresh.Click += (_, _) => _ = LoadCatalogAsync(forceRefresh: true);
-        _btnCheck.Click += (_, _) =>
-        {
-            // Shift+点击直接强制全量；普通点击若有 6 小时内结果，先询问是否强制重测。
-            if ((ModifierKeys & Keys.Shift) != 0)
-            {
-                _ = StartCheckAsync(forceAll: true);
-                return;
-            }
-            if (HasFreshCheckResults())
-            {
-                bool force = MessageBox.Show(this,
-                    "最近 6 小时内已经测过频道。\n是否强制重新检测全部频道？\n（选“否”则本次不测）",
-                    "开始测活", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
-                    MessageBoxDefaultButton.Button2) == DialogResult.Yes;
-                if (!force) return; // 「否」= 算了，本次不测
-                _ = StartCheckAsync(forceAll: true);
-                return;
-            }
-            _ = StartCheckAsync(forceAll: false);
-        };
+        _btnCheck.Click += (_, _) => StartCheckWithFreshPrompt(full: true);
+        _btnCheckList.Click += (_, _) => StartCheckWithFreshPrompt(full: false);
         _btnStop.Click += (_, _) => _checkController.StopScan();
         _btnSummary.Click += (_, _) => ShowSummary();
         _btnTheme.Click += (_, _) => ShowThemeMenu();
@@ -774,7 +756,7 @@ public partial class MainForm : Form
         if (answer == DialogResult.Yes)
             _ = StartCheckAsync();
         else
-            SetStatus("已跳过扫描：随时可点工具栏绿色的「开始检测」更新频道状态。");
+            SetStatus("已跳过扫描：随时可点工具栏的「测活全部」或「测活列表」更新频道状态。");
     }
 
     protected override void OnShown(EventArgs e)
@@ -1005,21 +987,52 @@ public partial class MainForm : Form
     private bool HasFreshCheckResults() =>
         _checkController.Results.Values.Any(r => r.IsFresh(Services.ChannelChecker.FreshTtl));
 
-    private Task StartCheckAsync(bool forceAll = false) =>
+    private void StartCheckWithFreshPrompt(bool full)
+    {
+        if (!full && _view.Count == 0)
+        {
+            SetStatus("当前列表为空，没有可测活的频道", AppStatusSeverity.Warning);
+            return;
+        }
+
+        // Shift+点击直接强制；普通点击若有 6 小时内结果，先询问是否强制重测。
+        if ((ModifierKeys & Keys.Shift) != 0)
+        {
+            _ = StartCheckAsync(forceAll: true, subset: full ? null : _view.ToArray());
+            return;
+        }
+        if (HasFreshCheckResults())
+        {
+            bool force = MessageBox.Show(this,
+                full
+                    ? "最近 6 小时内已经测过频道。\n是否强制重新检测全部频道？\n（选“否”则本次不测）"
+                    : $"最近 6 小时内已经测过频道。\n是否强制重新检测当前列表的 {_view.Count:N0} 个频道？\n（选“否”则本次不测）",
+                full ? "测活全部" : "测活列表", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+            if (!force) return; // 「否」= 算了，本次不测
+            _ = StartCheckAsync(forceAll: true, subset: full ? null : _view.ToArray());
+            return;
+        }
+        _ = StartCheckAsync(forceAll: false, subset: full ? null : _view.ToArray());
+    }
+
+    private Task StartCheckAsync(bool forceAll = false, IReadOnlyList<Channel>? subset = null) =>
         _checkController.StartScanAsync(
             _catalogController.CurrentCatalog,
             (int)_numericConcurrency.Value,
             (int)_numericTimeout.Value * 1000,
             forceAll,
-            _btnCheck.Enabled,
+            _btnCheck.Enabled && _btnCheckList.Enabled,
             (canCheck, canStop, pct) =>
             {
                 _btnCheck.Enabled = canCheck;
+                _btnCheckList.Enabled = canCheck;
                 _btnStop.Enabled = canStop;
                 _progress.Value = pct;
             },
             ApplyFilterAsync,
-            _grid.InvalidateStatusColumns);
+            _grid.InvalidateStatusColumns,
+            subset);
 
     private async Task ApplyFilterAsync()
     {
@@ -1078,7 +1091,7 @@ public partial class MainForm : Form
                 emptyHint: _onlyFavorites
                     ? "还没有收藏频道。右键任意频道选择「加入收藏」，或点击工具栏「收藏」返回全部频道。"
                     : criteria.OnlyOnline || criteria.StatusFilter == "在线"
-                        ? "当前只显示「在线」频道。可先点击「开始测活」，或点击下方按钮查看全部频道。"
+                        ? "当前只显示「在线」频道。可先点击「测活全部」或「测活列表」，或点击下方按钮查看全部频道。"
                         : "可尝试缩短关键字、取消部分国家或分类勾选。",
                 showResetAction: true);
 

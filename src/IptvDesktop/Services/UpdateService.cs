@@ -46,7 +46,8 @@ public static class UpdateService
     public const string LatestWebUrl = $"https://github.com/{RepoOwner}/{RepoName}/releases/latest";
     public const string ReleasesPageUrl = $"https://github.com/{RepoOwner}/{RepoName}/releases";
 
-    private const long MinValidExeBytes = 1024 * 1024; // 1 MB
+    private const long MinValidExeBytes = 1024 * 1024; // 1 MB（单文件 exe 补丁）
+    private const long MinValidDllBytes = 100 * 1024;  // 100 KB（多文件版应用 DLL 补丁）
 
     public static Version GetCurrentVersion()
     {
@@ -153,7 +154,8 @@ public static class UpdateService
         var lower = name.Trim().ToLowerInvariant();
         if (lower.EndsWith(".zip", StringComparison.Ordinal))
             return lower.Contains("patch") || lower.Contains("-app-");
-        return string.Equals(lower, "iptvdesktop.exe", StringComparison.Ordinal);
+        return string.Equals(lower, "iptvdesktop.exe", StringComparison.Ordinal)
+            || string.Equals(lower, "iptvdesktop.dll", StringComparison.Ordinal);
     }
 
     private static UpdateAssetInfo? SelectPreferredPatchAsset(List<UpdateAssetInfo> assets) =>
@@ -164,7 +166,8 @@ public static class UpdateService
                                       a.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
                                       a.Name.Contains("-app-", StringComparison.OrdinalIgnoreCase))
         ?? assets.FirstOrDefault(a => HasValidSha256(a) &&
-                                      string.Equals(a.Name, "IptvDesktop.exe", StringComparison.OrdinalIgnoreCase));
+                                      (string.Equals(a.Name, "IptvDesktop.exe", StringComparison.OrdinalIgnoreCase) ||
+                                       string.Equals(a.Name, "IptvDesktop.dll", StringComparison.OrdinalIgnoreCase)));
 
     private static bool HasValidSha256(UpdateAssetInfo asset) =>
         !string.IsNullOrWhiteSpace(asset.Sha256Hex)
@@ -388,18 +391,24 @@ public static class UpdateService
                 ZipFile.ExtractToDirectory(downloadPath, extractedDir, overwriteFiles: true);
                 try { File.Delete(downloadPath); } catch { }
             }
-            else if (string.Equals(asset.Name, "IptvDesktop.exe", StringComparison.OrdinalIgnoreCase))
+            else if (string.Equals(asset.Name, "IptvDesktop.exe", StringComparison.OrdinalIgnoreCase)
+                     || string.Equals(asset.Name, "IptvDesktop.dll", StringComparison.OrdinalIgnoreCase))
             {
-                File.Move(downloadPath, Path.Combine(extractedDir, "IptvDesktop.exe"), overwrite: true);
+                File.Move(downloadPath, Path.Combine(extractedDir, asset.Name), overwrite: true);
             }
             else
             {
                 throw new InvalidOperationException($"不支持的增量更新包格式：{asset.Name}");
             }
 
+            // 多文件版补丁：IptvDesktop.dll 存在即有效（运行库 DLL 已在完整版目录，不再重复下发）。
+            // 兼容旧版单文件 exe 补丁。
+            var newDll = Path.Combine(extractedDir, "IptvDesktop.dll");
+            var hasDll = File.Exists(newDll) && new FileInfo(newDll).Length >= MinValidDllBytes;
             var newExe = Path.Combine(extractedDir, "IptvDesktop.exe");
-            if (!File.Exists(newExe) || new FileInfo(newExe).Length < MinValidExeBytes)
-                throw new InvalidDataException("更新包中缺少有效的主程序 IptvDesktop.exe。");
+            var hasExe = File.Exists(newExe) && new FileInfo(newExe).Length >= MinValidExeBytes;
+            if (!hasDll && !hasExe)
+                throw new InvalidDataException("更新包中缺少有效的 IptvDesktop.dll 或 IptvDesktop.exe。");
 
             return extractedDir;
         }

@@ -69,11 +69,12 @@ public sealed class CheckController
         bool canStart,
         Action<bool, bool, int> updateScanUi,
         Func<Task> applyFilterAsync,
-        Action invalidateStatusColumns)
+        Action invalidateStatusColumns,
+        IReadOnlyList<Channel>? subset = null)
     {
         var task = StartScanCoreAsync(
             catalog, concurrency, timeoutMs, forceAll, canStart,
-            updateScanUi, applyFilterAsync, invalidateStatusColumns);
+            updateScanUi, applyFilterAsync, invalidateStatusColumns, subset);
         _activeScanTask = task;
         return task;
     }
@@ -86,7 +87,8 @@ public sealed class CheckController
         bool canStart,
         Action<bool, bool, int> updateScanUi,
         Func<Task> applyFilterAsync,
-        Action invalidateStatusColumns)
+        Action invalidateStatusColumns,
+        IReadOnlyList<Channel>? subset)
     {
         if (catalog is null || !canStart)
             return;
@@ -96,10 +98,11 @@ public sealed class CheckController
             return;
         }
 
-        var targets = ChannelListFilter.OrderForChecking(catalog.Channels);
+        var targets = ChannelListFilter.OrderForChecking(subset ?? catalog.Channels);
         if (targets.Count == 0)
         {
-            _setStatus("当前没有可检测的频道", AppStatusSeverity.Normal, false);
+            _setStatus(subset is null ? "当前没有可检测的频道" : "当前列表为空，没有可检测的频道",
+                AppStatusSeverity.Normal, false);
             return;
         }
 
@@ -139,7 +142,18 @@ public sealed class CheckController
             if (generation != _checkGeneration || _isDisposed())
                 return;
 
-            Results = new ConcurrentDictionary<string, CheckResult>(checkedResults, StringComparer.OrdinalIgnoreCase);
+            if (subset is null)
+            {
+                Results = new ConcurrentDictionary<string, CheckResult>(checkedResults, StringComparer.OrdinalIgnoreCase);
+            }
+            else
+            {
+                // 列表模式：只覆盖本次检测过的频道，其它频道沿用旧结果，避免状态丢失。
+                var merged = new ConcurrentDictionary<string, CheckResult>(liveResults, StringComparer.OrdinalIgnoreCase);
+                foreach (var pair in checkedResults)
+                    merged[pair.Key] = pair.Value;
+                Results = merged;
+            }
             await applyFilterAsync();
 
             var online = Results.Values.Count(r => r.IsOnline);

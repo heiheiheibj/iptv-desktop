@@ -10,6 +10,7 @@ public partial class MainForm
     private Panel _header = null!;
     private ActionButton _btnRefresh = null!;
     private ActionButton _btnCheck = null!;
+    private ActionButton _btnCheckList = null!;
     private ActionButton _btnStop = null!;
     private ActionButton _btnSummary = null!;
     private ActionButton _btnTheme = null!;
@@ -120,7 +121,8 @@ public partial class MainForm
         };
 
         _btnRefresh = new ActionButton("更新片源", VectorIconKind.Refresh, Theme.PrimarySoft, Theme.Primary, Theme.SelectionBg, Theme.PrimarySoft) { Visible = false };
-        _btnCheck = new ActionButton("开始测活", VectorIconKind.Check, Theme.Online, Theme.OnAccentText, Theme.OnlineHover, Theme.Online);
+        _btnCheck = new ActionButton("测活全部", VectorIconKind.Check, Theme.Online, Theme.OnAccentText, Theme.OnlineHover, Theme.Online);
+        _btnCheckList = new ActionButton("测活列表", VectorIconKind.Check, Theme.PrimarySoft, Theme.Primary, Theme.SelectionBg, Theme.PrimarySoft);
         _btnStop = new ActionButton("停止", VectorIconKind.Stop, Theme.ErrorBg, Theme.ErrorText, Theme.ErrorHover, Theme.ErrorBg) { Enabled = false };
         _btnSummary = new ActionButton("分类统计", VectorIconKind.Summary, Theme.SurfaceMuted, Theme.TextSecondary, Theme.SurfaceHover, Theme.Border) { Visible = false };
         _btnTheme = new ActionButton("皮肤", VectorIconKind.Palette, Theme.PrimarySoft, Theme.Primary, Theme.SelectionBg, Theme.PrimarySoft) { Visible = false };
@@ -153,6 +155,7 @@ public partial class MainForm
 
         actionsFlow.Controls.Add(_btnRefresh);
         actionsFlow.Controls.Add(_btnCheck);
+        actionsFlow.Controls.Add(_btnCheckList);
         actionsFlow.Controls.Add(_btnStop);
         actionsFlow.Controls.Add(_btnSummary);
         actionsFlow.Controls.Add(_btnTheme);

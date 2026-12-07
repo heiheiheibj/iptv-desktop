@@ -261,7 +261,36 @@ public sealed class WhisperService : IDisposable
         }
     }
 
-    private static async Task<string> RunProcessorAsync(
+    private static Task<string> RunProcessorAsync(
+        WhisperProcessor processor,
+        float[] pcm16kMono,
+        CancellationToken cancellationToken)
+    {
+        // 专用线程跑 native 推理并降为 BelowNormal：避免 Whisper 把 CPU 占满导致播放解码掉帧。
+        // 线程池线程优先级会随复用串味，用 LongRunning 独占线程；native 推理在该线程发起，
+        // 即使后续 await continuation 切走，CPU 密集段已按低优先级执行。
+        return Task.Factory.StartNew(
+            () =>
+            {
+                var thread = Thread.CurrentThread;
+                var original = thread.Priority;
+                try
+                {
+                    thread.Priority = ThreadPriority.BelowNormal;
+                    return RunProcessorCore(processor, pcm16kMono, cancellationToken)
+                        .GetAwaiter().GetResult();
+                }
+                finally
+                {
+                    thread.Priority = original;
+                }
+            },
+            cancellationToken,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+    }
+
+    private static async Task<string> RunProcessorCore(
         WhisperProcessor processor,
         float[] pcm16kMono,
         CancellationToken cancellationToken)
