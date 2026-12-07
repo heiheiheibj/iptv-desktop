@@ -194,12 +194,11 @@ public sealed class PlayerService : IDisposable
             $"--network-caching={NetworkCachingMs}",
             $"--live-caching={NetworkCachingMs}",
             "--http-reconnect",
-            // 抗卡顿：放宽时钟抖动容忍、限制解码线程避免与 Whisper 抢满 CPU、强制 IPv4 绕开慢 IPv6 路径。
+            // 抗卡顿：放宽时钟抖动容忍、限制解码线程避免与 Whisper 抢满 CPU。
             "--clock-jitter=2000",
             "--clock-synchro=0",
             "--avcodec-threads=4",
-            "--ipv4",
-            "--http-continuous"
+            "--ipv4"
         };
         // auto 时不传 --avcodec-hw，交由 LibVLC 自行选择；none 强制软解。
         var hw = SubtitleOptions.NormalizeHardwareDecoding(_subtitleOptions.Video.HardwareDecoding);
