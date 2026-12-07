@@ -131,8 +131,7 @@ function Copy-StageToTarget {
 
 function Copy-SubtitleBundle {
     param(
-        [string]$TargetDir,
-        [bool]$IncludeMultilingual
+        [string]$TargetDir
     )
 
     Copy-StageToTarget -TargetDir $TargetDir
@@ -142,25 +141,11 @@ function Copy-SubtitleBundle {
         Copy-Item $cfgSrc (Join-Path $TargetDir 'Config') -Recurse -Force
     }
 
+    # 模型文件不再随发布包分发，只保留空的 Models 目录结构。
+    # 用户从 GitHub Release 单独下载 ggml-*.bin 后放入该目录即可启用字幕。
     $modelsOut = Join-Path $TargetDir 'Models'
     New-Item -ItemType Directory -Force -Path $modelsOut | Out-Null
-    $baseEn = Join-Path $root 'Models\ggml-base.en.bin'
-    if (-not (Test-Path $baseEn)) {
-        throw "缺少英文语音模型：$baseEn，已中止构建以免产出无字幕能力残次包。"
-    }
-    Copy-Item $baseEn (Join-Path $modelsOut 'ggml-base.en.bin') -Force
-    Write-Host "Bundled Models/ggml-base.en.bin -> $TargetDir"
-
-    if ($IncludeMultilingual) {
-        foreach ($extra in @('ggml-small.bin', 'ggml-small-cantonese.bin')) {
-            $src = Join-Path $root "Models\$extra"
-            if (-not (Test-Path $src)) {
-                throw "完整翻译版缺少多语种模型：$src，已中止构建。"
-            }
-            Copy-Item $src (Join-Path $modelsOut $extra) -Force
-            Write-Host "Bundled Models/$extra -> $TargetDir"
-        }
-    }
+    Write-Host "Prepared empty Models directory -> $TargetDir"
 
     foreach ($runtime in @(
         @{ Package = 'whisper.net.runtime'; RelTarget = 'runtimes\win-x64'; Label = 'Whisper CPU win-x64 DLLs'; Required = $true },
@@ -189,39 +174,13 @@ if ($Variant -in @('All', 'Lite')) {
 }
 
 if ($Variant -in @('All', 'Subtitle')) {
-    Write-Host "Creating Subtitle (English base.en) edition -> $subtitleOut"
-    Copy-SubtitleBundle -TargetDir $subtitleOut -IncludeMultilingual $false
-
-    # 分离日韩粤语多语种模型扩展包，控制字幕版基础包体积
-    $addonModels = Join-Path $addonOut 'Models'
-    $copiedAddon = $false
-    foreach ($extra in @('ggml-small.bin', 'ggml-small-cantonese.bin')) {
-        $srcModel = Join-Path $root "Models\$extra"
-        if (Test-Path $srcModel) {
-            New-Item -ItemType Directory -Force -Path $addonModels | Out-Null
-            Copy-Item $srcModel (Join-Path $addonModels $extra) -Force
-            $copiedAddon = $true
-        }
-    }
-    if ($copiedAddon) {
-        @'
-IPTV 播放器 — 日语 / 韩语 / 粤语字幕扩展模型包
-=================================================
-
-使用方法：
-1. 将本文件夹内的 Models 目录复制到「IPTV-字幕版」根目录中合并。
-2. 启动播放器，右键点击底部「字幕」按钮，即可切换：
-   - 识别语言：日语 (ja · small)
-   - 识别语言：韩语 (ko · small)
-   - 识别语言：粤语 (yue · 社区微调)
-'@ | Set-Content (Join-Path $addonOut '使用说明.txt') -Encoding UTF8
-        Write-Host "Created Japanese/Korean/Cantonese addon pack -> $addonOut"
-    }
+    Write-Host "Creating Subtitle edition (empty Models directory; models downloaded separately) -> $subtitleOut"
+    Copy-SubtitleBundle -TargetDir $subtitleOut
 }
 
 if ($Variant -in @('All', 'Full')) {
-    Write-Host "Creating Full Subtitle & Translation (en/ja/ko) edition -> $fullOut"
-    Copy-SubtitleBundle -TargetDir $fullOut -IncludeMultilingual $true
+    Write-Host "Creating Full Subtitle & Translation edition (empty Models directory; models downloaded separately) -> $fullOut"
+    Copy-SubtitleBundle -TargetDir $fullOut
 }
 
 # 生成轻量级增量更新包：只含应用代码 IptvDesktop.dll + 依赖/运行时清单 + 主题/资源/配置。

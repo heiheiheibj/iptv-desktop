@@ -52,7 +52,7 @@ dotnet build iptv.sln -c Release
 # 测试
 dotnet test iptv.sln -c Release
 
-# 发布全部版本（纯净版 / 字幕版 / 完整翻译版 / 字幕扩展包 / DLL-only 补丁）
+# 发布全部版本（纯净版 / 字幕版 / 完整翻译版 / DLL-only 补丁）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\publish.ps1 -Variant All
 
 # 也可使用两个薄封装脚本分别构建：
@@ -62,7 +62,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\publish.ps1 -Variant
 .\编译-带完全翻译版.bat
 ```
 
-发布目录生成于 `publish\IPTV-纯净版\`、`publish\IPTV-字幕版\`、`publish\IPTV-完整翻译版\` 与 `publish\IPTV-日韩语字幕扩展包\`。v1.13.0+ 的 `IptvDesktop.exe` 是**多文件自包含主程序**，同目录 `.NET` 运行库 DLL、`vlc\`、`data\`、`themes\`、`logos-seed.zip`（以及字幕版中的 `Models\`、`Config\`、`runtimes\`）均为运行所需资源；分发时必须打包整个文件夹，不能只拷贝 exe。增量补丁为 `publish\IptvDesktop-v<版本>-Patch-win-x64.zip`（约 0.4 MB），仅适用于已安装 v1.13.0+ 多文件版的用户。
+发布目录生成于 `publish\IPTV-纯净版\`、`publish\IPTV-字幕版\`、`publish\IPTV-完整翻译版\`。v1.13.0+ 的 `IptvDesktop.exe` 是**多文件自包含主程序**，同目录 `.NET` 运行库 DLL、`vlc\`、`data\`、`themes\`、`logos-seed.zip`（以及字幕版中的空 `Models\`、`Config\`、`runtimes\`）均为运行所需资源；分发时必须打包整个文件夹，不能只拷贝 exe。
+
+字幕相关发布包**只保留空的 `Models\` 目录，不再内置 `ggml-*.bin` 模型文件**。请从 GitHub Release 单独下载模型文件，再放入程序目录的 `Models\`：
+
+- `ggml-base.en.bin`：英文字幕基础模型；
+- `ggml-small.bin`：日/韩多语种模型；
+- `ggml-small-cantonese.bin`：粤语社区微调模型。
+
+增量补丁为 `publish\IptvDesktop-v<版本>-Patch-win-x64.zip`（约 0.4 MB），仅适用于已安装 v1.13.0+ 多文件版的用户。
 
 ### 准备 VLC 运行库
 
