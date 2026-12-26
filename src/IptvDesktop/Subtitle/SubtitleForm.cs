@@ -30,6 +30,7 @@ public sealed class SubtitleForm : Form
     private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
     private readonly Label _label;
+    private Font _subtitleFont;
     private readonly System.Windows.Forms.Timer _minTimer = new();
     private readonly System.Windows.Forms.Timer _maxTimer = new();
     private readonly SynchronizationContext? _uiContext;
@@ -61,12 +62,13 @@ public sealed class SubtitleForm : Form
         Size = new Size(760, 86);
         SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint, true);
 
+        _subtitleFont = CreateFont(_options.FontFamily, _options.FontSize);
         _label = new Label
         {
             Dock = DockStyle.Fill,
             BackColor = Color.Black,
             ForeColor = ResolveTextColor(_options.TextColor),
-            Font = CreateFont(_options.FontFamily, _options.FontSize),
+            Font = _subtitleFont,
             TextAlign = ContentAlignment.MiddleCenter,
             AutoEllipsis = true,
             UseMnemonic = false,
@@ -283,10 +285,19 @@ public sealed class SubtitleForm : Form
         if (!forceUpdate && effectiveSize == _lastEffectiveFontSize)
             return;
 
+        // WinForms 发现字体等值时会继续使用原对象，保存其它设置时不能把它释放。
+        var replacement = CreateFont(_options.FontFamily, effectiveSize);
+        if (_subtitleFont.Equals(replacement))
+        {
+            replacement.Dispose();
+            return;
+        }
+
+        var previous = _subtitleFont;
+        _label.Font = replacement;
+        _subtitleFont = replacement;
         _lastEffectiveFontSize = effectiveSize;
-        var oldFont = _label.Font;
-        _label.Font = CreateFont(_options.FontFamily, effectiveSize);
-        oldFont.Dispose();
+        previous.Dispose();
     }
 
     private void DisplayImmediate(string text)
@@ -380,5 +391,7 @@ public sealed class SubtitleForm : Form
             _maxTimer.Dispose();
         }
         base.Dispose(disposing);
+        if (disposing)
+            _subtitleFont.Dispose();
     }
 }

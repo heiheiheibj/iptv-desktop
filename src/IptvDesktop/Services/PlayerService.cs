@@ -146,6 +146,7 @@ public sealed class PlayerService : IDisposable
     {
         try
         {
+            var timer = System.Diagnostics.Stopwatch.StartNew();
             var vlcDir = Path.Combine(AppContext.BaseDirectory, "vlc");
             var pluginDir = Path.Combine(vlcDir, "plugins");
             if (Directory.Exists(vlcDir) && File.Exists(Path.Combine(vlcDir, "libvlc.dll")))
@@ -159,7 +160,11 @@ public sealed class PlayerService : IDisposable
                 Core.Initialize();
             }
 
-            _libVlc = new LibVLC(BuildLibVlcOptions());
+            var coreMs = timer.ElapsedMilliseconds;
+            var options = BuildLibVlcOptions();
+            var optionsMs = timer.ElapsedMilliseconds;
+            _libVlc = new LibVLC(options);
+            var engineMs = timer.ElapsedMilliseconds;
             _libVlc.Log += OnVlcLog;
 
             _player = CreateMediaPlayer(_libVlc);
@@ -172,6 +177,7 @@ public sealed class PlayerService : IDisposable
             }
 
             _healthTimer = new System.Threading.Timer(OnHealthTimerTick, null, 1000, 1000);
+            AppLog.Info($"[Player] 初始化耗时(ms)：加载={coreMs} 配置={optionsMs - coreMs} 引擎={engineMs - optionsMs} 播放器={timer.ElapsedMilliseconds - engineMs}");
 
             // 初始化阶段不把 MediaPlayer 挂到 VideoView：LibVLC 会立即创建原生视频窗口，
             // 该窗口在待机时可能越界盖住频道列表。改为首次播放时再挂载。
@@ -206,6 +212,7 @@ public sealed class PlayerService : IDisposable
             options.Add($"--avcodec-hw={hw}");
         if (Directory.Exists(pluginDir))
             options.Add($"--plugin-path={pluginDir}");
+        VlcTrustStore.AddOptions(options);
         return options.ToArray();
     }
 
@@ -492,12 +499,11 @@ public sealed class PlayerService : IDisposable
             {
                 try { player.SetAudioDelay(_subtitleOptions.Audio.AudioSyncOffsetMs * 1000L); } catch { }
             }
-            PlaybackStarted?.Invoke(this, EventArgs.Empty);
             UpdateTracker(t => t.OnPlaying(DateTime.UtcNow));
         };
         player.Paused += (_, _) =>
         {
-            if (!_isSwitching)
+            if (!_isSwitching && !_isPaused)
                 UpdateTracker(t => t.OnPaused(DateTime.UtcNow));
         };
         player.EndReached += (_, _) =>
@@ -509,9 +515,8 @@ public sealed class PlayerService : IDisposable
         {
             if (_isSwitching)
                 return;
-            var info = UpdateTracker(t => t.OnEncounteredError(DateTime.UtcNow, IsNetworkAvailable()));
-            if (info is not null)
-                Error?.Invoke(this, info.Message);
+            // StatusChanged 已经负责失败回写和切换线路，重复触发 Error 会误伤刚切换的备用源。
+            UpdateTracker(t => t.OnEncounteredError(DateTime.UtcNow, IsNetworkAvailable()));
         };
         player.TimeChanged += (_, e) =>
         {
@@ -552,13 +557,19 @@ public sealed class PlayerService : IDisposable
         }
     }
 
+    internal static void AddHttpOptions(Media media, Channel channel)
+    {
+        if (channel.Headers.TryGetValue("User-Agent", out var userAgent) && !string.IsNullOrWhiteSpace(userAgent))
+            media.AddOption($":http-user-agent={userAgent}");
+        // HTTP 请求头名为 Referer，但 VLC 选项名使用双 r 的 referrer。
+        if (channel.Headers.TryGetValue("Referer", out var referer) && !string.IsNullOrWhiteSpace(referer))
+            media.AddOption($":http-referrer={referer}");
+    }
+
     private Media BuildMedia(LibVLC libVlc, Channel channel, int networkCachingMs)
     {
         var media = new Media(libVlc, channel.Url, FromType.FromLocation);
-        if (channel.Headers.TryGetValue("User-Agent", out var userAgent) && !string.IsNullOrWhiteSpace(userAgent))
-            media.AddOption($":http-user-agent={userAgent}");
-        if (channel.Headers.TryGetValue("Referer", out var referer) && !string.IsNullOrWhiteSpace(referer))
-            media.AddOption($":http-referer={referer}");
+        AddHttpOptions(media, channel);
         var clamped = Math.Clamp(networkCachingMs, MinNetworkCachingMs, MaxNetworkCachingMs);
         media.AddOption($":network-caching={clamped}");
         media.AddOption($":live-caching={clamped}");
@@ -620,12 +631,23 @@ public sealed class PlayerService : IDisposable
     /// 异步切换频道：将 LibVLC Stop/Play 移出 UI 线程，避免坏源阻塞卡死界面。
     /// 快速连点切台时只执行最后一次请求。
     /// </summary>
-    public Task<bool> ReloadCurrentChannelAsync()
+    public async Task<bool> ReloadCurrentChannelAsync()
     {
         var channel = _currentChannel;
         if (channel is null || _libVlc is null || _player is null || _disposed)
-            return Task.FromResult(false);
-        return PlayAsync(channel).ContinueWith(_ => true, TaskScheduler.Default);
+            return false;
+        try
+        {
+            await PlayAsync(channel).ConfigureAwait(false);
+            return ReferenceEquals(channel, _currentChannel);
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed && ReferenceEquals(channel, _currentChannel))
+                UpdateTracker(t => t.OnEncounteredError(DateTime.UtcNow, IsNetworkAvailable()));
+            AppLog.Warn($"[Player] 重新加载频道失败：{ex.GetType().Name}");
+            return false;
+        }
     }
 
     public Task PlayAsync(Channel channel)
@@ -658,7 +680,7 @@ public sealed class PlayerService : IDisposable
             if (_disposed || player is null || libVlc is null || generation != Volatile.Read(ref _playGeneration))
                 return;
 
-            _currentChannel = channel;
+            _isSwitching = true;
             if (_isPaused)
             {
                 _isPaused = false;
@@ -667,7 +689,6 @@ public sealed class PlayerService : IDisposable
 
             EnsureViewAttached();
 
-            _isSwitching = true;
             ChannelSwitching?.Invoke(this, EventArgs.Empty);
             player.Stop();
             _audioOutput?.SetPaused(false);
@@ -684,6 +705,7 @@ public sealed class PlayerService : IDisposable
             if (_disposed || generation != Volatile.Read(ref _playGeneration))
                 return;
 
+            _currentChannel = channel;
             var media = BuildMedia(libVlc, channel, cachingOverrideMs ?? NetworkCachingMs);
 
             lock (_mediaLock)
@@ -694,7 +716,8 @@ public sealed class PlayerService : IDisposable
 
             UpdateTracker(t => t.BeginPlay(channel.Name, DateTime.UtcNow));
             // 必须在 Play() 之后才解除切换标记：否则旧媒体的迟到错误事件会误报成新频道故障。
-            player.Play();
+            if (!player.Play())
+                throw new InvalidOperationException("播放器未能启动该线路");
             _isSwitching = false;
 
             _audioOutput?.SetVolumeState(_volume, _muted);
@@ -796,17 +819,19 @@ public sealed class PlayerService : IDisposable
         ChannelSwitching?.Invoke(this, EventArgs.Empty);
         UpdateTracker(t => t.Stop());
         DetachView(generation);
-        _ = Task.Run(() =>
+        _ = Task.Run(async () =>
         {
-            // 若期间已开始新的播放，本次 Stop 必须失效，不能停掉新频道。
-            if (generation != Volatile.Read(ref _playGeneration))
-                return;
+            await _playGate.WaitAsync().ConfigureAwait(false);
             try
             {
+                // 与换台共用同一把锁，避免校验通过后才执行的 Stop 停掉新频道。
+                if (_disposed || generation != Volatile.Read(ref _playGeneration))
+                    return;
                 _player?.Stop();
                 _audioOutput?.ClearBuffers();
             }
             catch { }
+            finally { _playGate.Release(); }
         });
     }
 
@@ -892,7 +917,7 @@ public sealed class PlayerService : IDisposable
     private void EvaluateCurrentHealth(bool isNetworkAvailable)
     {
         var player = _player;
-        if (player is null || _disposed || _isSwitching)
+        if (player is null || _disposed || _isSwitching || _isPaused)
             return;
 
         PlaybackSnapshot snapshot;
@@ -948,11 +973,14 @@ public sealed class PlayerService : IDisposable
     {
         PlaybackStatusInfo? info;
         PlaybackHealthState? state;
+        bool started;
         lock (_stateLock)
         {
             if (_disposed)
                 return null;
+            var confirmed = _tracker.PlaybackConfirmed;
             info = action(_tracker);
+            started = !confirmed && _tracker.PlaybackConfirmed;
             state = _tracker.CurrentStatus?.State;
         }
 
@@ -974,6 +1002,9 @@ public sealed class PlayerService : IDisposable
                 _stalledSinceUtc = DateTime.MinValue;
         }
 
+        // VLC 的 Playing 和时间推进可能先后到达，恢复暂停也会收到 Playing。每次开流只确认一次。
+        if (started && !_disposed)
+            PlaybackStarted?.Invoke(this, EventArgs.Empty);
         if (info is not null && !_disposed)
             StatusChanged?.Invoke(this, info);
         return info;

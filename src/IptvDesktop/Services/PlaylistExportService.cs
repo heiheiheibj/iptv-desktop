@@ -15,14 +15,15 @@ public static class PlaylistExportService
         var lines = new List<string> { "#EXTM3U" };
         foreach (var channel in channels)
         {
+            var name = string.IsNullOrWhiteSpace(channel.RawName) ? channel.Name : channel.RawName;
             var ua = channel.Headers.FirstOrDefault(h => h.Key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase)).Value;
             var referer = channel.Headers.FirstOrDefault(h => h.Key.Equals("Referer", StringComparison.OrdinalIgnoreCase)).Value;
             lines.Add($"#EXTINF:-1 tvg-id=\"{Attr(channel.Id)}\" tvg-logo=\"{Attr(channel.Logo)}\" " +
                       $"tvg-country=\"{Attr(channel.CountryCode)}\" tvg-language=\"{Attr(channel.Language)}\" " +
-                      $"group-title=\"{Attr(channel.CategoryText)}\"" +
+                      $"group-title=\"{Attr(string.Join(';', channel.Categories))}\"" +
                       (string.IsNullOrWhiteSpace(ua) ? string.Empty : $" http-user-agent=\"{Attr(ua)}\"") +
                       (string.IsNullOrWhiteSpace(referer) ? string.Empty : $" http-referrer=\"{Attr(referer)}\"") +
-                      $",{channel.Name}");
+                      $",{name}");
             lines.Add(channel.Url);
         }
         return lines;

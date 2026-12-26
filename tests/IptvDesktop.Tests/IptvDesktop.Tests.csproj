@@ -25,7 +25,9 @@
   </ItemGroup>
 
   <ItemGroup>
+    <None Include="..\..\data\index.m3u" Link="data\index.m3u" CopyToOutputDirectory="PreserveNewest" />
     <None Update="Fixtures\index-sample.m3u" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Fixtures\speech-en.flac" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

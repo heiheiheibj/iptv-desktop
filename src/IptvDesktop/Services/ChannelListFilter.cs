@@ -19,7 +19,20 @@ public static class ChannelListFilter
         string? sortColumn,
         bool sortAscending,
         CancellationToken token,
-        Func<string, int>? stabilityPenaltyProvider = null)
+        Func<string, int>? stabilityPenaltyProvider = null,
+        Func<Channel, int>? stabilityChannelPenaltyProvider = null)
+        => FilterWithCount(source, results, criteria, sortColumn, sortAscending, token,
+            stabilityPenaltyProvider, stabilityChannelPenaltyProvider).Rows;
+
+    internal static (List<Channel> Rows, int Matched) FilterWithCount(
+        IReadOnlyList<Channel> source,
+        IReadOnlyDictionary<string, CheckResult> results,
+        FilterCriteria criteria,
+        string? sortColumn,
+        bool sortAscending,
+        CancellationToken token,
+        Func<string, int>? stabilityPenaltyProvider = null,
+        Func<Channel, int>? stabilityChannelPenaltyProvider = null)
     {
         var list = new List<Channel>(Math.Min(source.Count, 1024));
         // 收藏夹模式：source 已是收藏集，忽略国家/分类/语言/状态等全部筛选，
@@ -34,7 +47,8 @@ public static class ChannelListFilter
                 if (favHasQuery && !MatchesQuery(c, criteria.Query)) continue;
                 list.Add(c);
             }
-            return SortAndTake(list, results, criteria, sortColumn, sortAscending, token);
+            return (SortAndTake(list, results, criteria, sortColumn, sortAscending, token,
+                stabilityPenaltyProvider, stabilityChannelPenaltyProvider), list.Count);
         }
 
         var hasQuery = !string.IsNullOrWhiteSpace(criteria.Query);
@@ -73,7 +87,7 @@ public static class ChannelListFilter
             if (hasLanguage && !criteria.Languages.Contains(c.Language))
                 continue;
 
-            results.TryGetValue(c.Key, out var res);
+            TryGetResult(results, c, out var res);
 
             if (criteria.OnlyOnline && res is not { IsOnline: true })
                 continue;
@@ -111,7 +125,8 @@ public static class ChannelListFilter
         }
 
         token.ThrowIfCancellationRequested();
-        return SortAndTake(list, results, criteria, sortColumn, sortAscending, token, stabilityPenaltyProvider);
+        return (SortAndTake(list, results, criteria, sortColumn, sortAscending, token,
+            stabilityPenaltyProvider, stabilityChannelPenaltyProvider), list.Count);
     }
 
     /// <summary>关键字匹配（对全部字段或缓存的 SearchBlob），收藏夹与普通列表共用。</summary>
@@ -119,7 +134,8 @@ public static class ChannelListFilter
         string.IsNullOrEmpty(c.SearchBlob)
             ? Contains(c.Name, q) || Contains(c.RawName, q) || Contains(c.Id, q) ||
               Contains(c.Country, q) || Contains(c.CountryCode, q) ||
-              Contains(c.CategoryText, q) || Contains(c.Language, q)
+              Contains(c.CategoryText, q) || Contains(c.Language, q) || Contains(c.Url, q) ||
+              c.Categories.Any(category => Contains(category, q))
             : c.SearchBlob.Contains(q, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>对已筛出的频道套用排序与 5000 行上限。</summary>
@@ -130,8 +146,10 @@ public static class ChannelListFilter
         string? sortColumn,
         bool sortAscending,
         CancellationToken token,
-        Func<string, int>? stabilityPenaltyProvider = null)
+        Func<string, int>? stabilityPenaltyProvider,
+        Func<Channel, int>? stabilityChannelPenaltyProvider)
     {
+        token.ThrowIfCancellationRequested();
         if (sortColumn is not null)
         {
             IEnumerable<Channel> sorted = sortColumn switch
@@ -140,7 +158,11 @@ public static class ChannelListFilter
                 "Country" => OrderByKey(list, c => c.CountryDisplay, sortAscending, StringComparer.OrdinalIgnoreCase),
                 "Category" => OrderByKey(list, c => c.CategoryText, sortAscending, StringComparer.OrdinalIgnoreCase),
                 "Status" => OrderByKey(list, c => StatusRank(results, c), sortAscending),
-                "Latency" => OrderByKey(list, c => LatencyRank(results, c), sortAscending),
+                "Latency" => OrderByKey(list, c =>
+                {
+                    var ms = LatencyRank(results, c);
+                    return !sortAscending && ms == long.MaxValue ? long.MinValue : ms;
+                }, sortAscending),
                 _ => list
             };
             return sorted.Take(MaxVisibleRows).ToList();
@@ -148,12 +170,14 @@ public static class ChannelListFilter
 
         if (criteria.SortByLatency)
             return list.OrderBy(c => LatencyRank(results, c))
-                .ThenBy(c => stabilityPenaltyProvider?.Invoke(c.Url) ?? 0)
+                .ThenBy(c => stabilityChannelPenaltyProvider?.Invoke(c)
+                    ?? stabilityPenaltyProvider?.Invoke(c.Url) ?? 0)
                 .ThenBy(c => c.CountryRank).ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
                 .Take(MaxVisibleRows).ToList();
 
         // 默认顺序：按 CountryRank 分 5 桶填充，达到 MaxVisibleRows 后跳过剩余桶的排序。
-        var useOnlineRanking = criteria.PrioritizeOnline && (results.Count > 0 || stabilityPenaltyProvider is not null);
+        var useOnlineRanking = criteria.PrioritizeOnline &&
+            (results.Count > 0 || stabilityPenaltyProvider is not null || stabilityChannelPenaltyProvider is not null);
         var buckets = new List<Channel>[5];
         for (var i = 0; i < list.Count; i++)
         {
@@ -169,35 +193,31 @@ public static class ChannelListFilter
             if (bucket is null || bucket.Count == 0)
                 continue;
 
-            bucket.Sort((a, b) =>
+            token.ThrowIfCancellationRequested();
+            // 测活与播放可能在排序时更新。每个频道只读取一次排序键，避免比较中途改变顺序。
+            IOrderedEnumerable<Channel> sorted;
+            if (useOnlineRanking)
             {
-                if (useOnlineRanking)
+                sorted = bucket.OrderBy(c =>
                 {
-                    var availCmp = AvailabilityRank(results, a).CompareTo(AvailabilityRank(results, b));
-                    if (availCmp != 0)
-                        return availCmp;
-                    var penA = stabilityPenaltyProvider?.Invoke(a.Url) ?? 0;
-                    var penB = stabilityPenaltyProvider?.Invoke(b.Url) ?? 0;
-                    var penCmp = penA.CompareTo(penB);
-                    if (penCmp != 0)
-                        return penCmp;
-                    var latCmp = LatencyRank(results, a).CompareTo(LatencyRank(results, b));
-                    if (latCmp != 0)
-                        return latCmp;
-                }
-
+                    TryGetResult(results, c, out var result);
+                    return (AvailabilityRank(result), stabilityChannelPenaltyProvider?.Invoke(c)
+                        ?? stabilityPenaltyProvider?.Invoke(c.Url) ?? 0,
+                        result is { IsOnline: true } ? result.LatencyMs : long.MaxValue);
+                });
                 if (rank >= 4)
-                {
-                    var countryCmp = StringComparer.OrdinalIgnoreCase.Compare(a.CountryDisplay, b.CountryDisplay);
-                    if (countryCmp != 0)
-                        return countryCmp;
-                }
-                return StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name);
-            });
+                    sorted = sorted.ThenBy(c => c.CountryDisplay, StringComparer.OrdinalIgnoreCase);
+                sorted = sorted.ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase);
+            }
+            else
+            {
+                sorted = rank >= 4
+                    ? bucket.OrderBy(c => c.CountryDisplay, StringComparer.OrdinalIgnoreCase)
+                        .ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
+                    : bucket.OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase);
+            }
 
-            var take = Math.Min(bucket.Count, MaxVisibleRows - ordered.Count);
-            for (var i = 0; i < take; i++)
-                ordered.Add(bucket[i]);
+            ordered.AddRange(sorted.Take(MaxVisibleRows - ordered.Count));
         }
 
         return ordered;
@@ -227,30 +247,36 @@ public static class ChannelListFilter
                 .ThenBy(c => c.Name, StringComparer.OrdinalIgnoreCase);
 
     /// <summary>可用性分桶：在线(0) &lt; 未检测(1) &lt; 离线/失效(2)。</summary>
-    public static int AvailabilityRank(IReadOnlyDictionary<string, CheckResult> results, Channel channel)
-    {
-        if (!results.TryGetValue(channel.Key, out var result) || result.Status == CheckStatus.Unknown)
-            return 1;
-        return result.IsOnline ? 0 : 2;
-    }
+    public static int AvailabilityRank(IReadOnlyDictionary<string, CheckResult> results, Channel channel) =>
+        AvailabilityRank(TryGetResult(results, channel, out var result) ? result : null);
 
-    /// <summary>状态排序：在线 &lt; HTTP错误 &lt; 超时 &lt; 网络错误 &lt; 地址无效 &lt; 未检测。</summary>
+    private static int AvailabilityRank(CheckResult? result) =>
+        result is null || result.Status == CheckStatus.Unknown ? 1 : result.IsOnline ? 0 : 2;
+
+    /// <summary>状态排序：在线、HTTP错误、内容无效、超时、网络错误、地址无效、未检测。</summary>
     public static int StatusRank(IReadOnlyDictionary<string, CheckResult> results, Channel channel) =>
-        results.TryGetValue(channel.Key, out var result)
-            ? result.Status switch
+        TryGetResult(results, channel, out var result)
+            ? result!.Status switch
             {
                 CheckStatus.Online => 0,
                 CheckStatus.HttpError => 1,
-                CheckStatus.Timeout => 2,
-                CheckStatus.NetworkError => 3,
-                CheckStatus.InvalidUrl => 4,
-                _ => 5
+                CheckStatus.InvalidContent => 2,
+                CheckStatus.Timeout => 3,
+                CheckStatus.NetworkError => 4,
+                CheckStatus.InvalidUrl => 5,
+                _ => 6
             }
-            : 5;
+            : 6;
 
     /// <summary>延迟排序：未在线/未检测排最后。</summary>
     public static long LatencyRank(IReadOnlyDictionary<string, CheckResult> results, Channel channel) =>
-        results.TryGetValue(channel.Key, out var result) && result.IsOnline
+        TryGetResult(results, channel, out var result) && result!.IsOnline
             ? result.LatencyMs
             : long.MaxValue;
+
+    private static bool TryGetResult(
+        IReadOnlyDictionary<string, CheckResult> results,
+        Channel channel,
+        out CheckResult? result) =>
+        results.TryGetValue(channel.LineKey, out result);
 }

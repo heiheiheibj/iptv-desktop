@@ -7,15 +7,14 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWindowsForms>true</UseWindowsForms>
     <LangVersion>12</LangVersion>
-    <Version>1.13.1</Version>
-    <FileVersion>1.13.1</FileVersion>
-    <AssemblyVersion>1.13.1</AssemblyVersion>
+    <Version>1.13.2</Version>
+    <FileVersion>$(Version)</FileVersion>
+    <AssemblyVersion>$(Version)</AssemblyVersion>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>true</SelfContained>
-    <PublishSingleFile>true</PublishSingleFile>
-    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
-    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <PublishSingleFile>false</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>false</IncludeNativeLibrariesForSelfExtract>
     <PublishTrimmed>false</PublishTrimmed>
     <DebugType>embedded</DebugType>
     <ApplicationIcon>Resources\app.ico</ApplicationIcon>
@@ -43,15 +42,14 @@
   <ItemGroup>
     <None Include="Resources\country-language-map.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\..\Config\subtitle.json" Link="Config\subtitle.json" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\..\Config\subtitle.json')" />
-    <None Include="..\..\Models\ggml-base.en.bin" Link="Models\ggml-base.en.bin" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\..\Models\ggml-base.en.bin')" />
-    <None Include="..\..\Models\ggml-small.bin" Link="Models\ggml-small.bin" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\..\Models\ggml-small.bin')" />
-    <None Include="..\..\Models\ggml-small-cantonese.bin" Link="Models\ggml-small-cantonese.bin" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\..\Models\ggml-small-cantonese.bin')" />
+    <None Include="..\..\Models\ggml-base.en.bin" Link="Models\ggml-base.en.bin" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" Condition="Exists('..\..\Models\ggml-base.en.bin')" />
+    <None Include="..\..\Models\ggml-small.bin" Link="Models\ggml-small.bin" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" Condition="Exists('..\..\Models\ggml-small.bin')" />
+    <None Include="..\..\Models\ggml-small-cantonese.bin" Link="Models\ggml-small-cantonese.bin" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" Condition="Exists('..\..\Models\ggml-small-cantonese.bin')" />
   </ItemGroup>
 
-  <Target Name="EnsureWhisperNativeOutsideSingleFile" BeforeTargets="AssignTargetPaths">
-    <ItemGroup>
-      <None Update="@(None)" ExcludeFromSingleFile="true" Condition="$([System.String]::Copy('%(None.TargetPath)').StartsWith('runtimes/'))" />
-    </ItemGroup>
-  </Target>
+  <ItemGroup>
+    <None Include="..\..\themes\*.json" Link="themes\%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="..\..\data\index.m3u" Link="data\index.m3u" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
 
 </Project>

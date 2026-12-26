@@ -429,14 +429,31 @@ public static class UpdateService
             $"$SourceDir = '{EscapePs(sourceDir)}'\r\n" +
             $"$InstallDir = '{EscapePs(installDir)}'\r\n" +
             $"$TempRoot = '{EscapePs(tempRoot)}'\r\n" +
+            "$BackupRoot = Join-Path $TempRoot 'backup'\r\n" +
+            "$backedUp = @()\r\n" +
+            "$created = @()\r\n" +
+            "$manifest = [ordered]@{ Existing = @(); Added = @() }\r\n" +
+            "try {\r\n" +
             $"try {{ Wait-Process -Id $TargetPid -Timeout 20 -ErrorAction SilentlyContinue }} catch {{}}\r\n" +
             $"Start-Sleep -Milliseconds 300\r\n" +
+            "New-Item -ItemType Directory -Path $BackupRoot -Force | Out-Null\r\n" +
             $"$files = Get-ChildItem -Path $SourceDir -Recurse -File\r\n" +
             $"foreach ($f in $files) {{\r\n" +
             $"    $rel = $f.FullName.Substring($SourceDir.Length).TrimStart('\\', '/')\r\n" +
             $"    $dst = Join-Path $InstallDir $rel\r\n" +
+            $"    $backup = Join-Path $BackupRoot $rel\r\n" +
             $"    $dstDir = Split-Path -Parent $dst\r\n" +
+            $"    $backupDir = Split-Path -Parent $backup\r\n" +
             $"    if (-not (Test-Path $dstDir)) {{ New-Item -ItemType Directory -Path $dstDir -Force | Out-Null }}\r\n" +
+            $"    if (Test-Path -LiteralPath $dst) {{\r\n" +
+            $"        if (-not (Test-Path $backupDir)) {{ New-Item -ItemType Directory -Path $backupDir -Force | Out-Null }}\r\n" +
+            $"        Copy-Item -LiteralPath $dst -Destination $backup -Force\r\n" +
+            $"        $backedUp += $rel\r\n" +
+            $"        $manifest.Existing += [ordered]@{{ RelativePath = $rel; Sha256 = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash }}\r\n" +
+            $"    }} else {{\r\n" +
+            $"        $created += $rel\r\n" +
+            $"        $manifest.Added += $rel\r\n" +
+            $"    }}\r\n" +
             $"    for ($i = 0; $i -lt 15; $i++) {{\r\n" +
             $"        try {{\r\n" +
             $"            Copy-Item -LiteralPath $f.FullName -Destination $dst -Force\r\n" +
@@ -446,10 +463,32 @@ public static class UpdateService
             $"            Start-Sleep -Milliseconds 300\r\n" +
             $"        }}\r\n" +
             $"    }}\r\n" +
+            $"    if ((Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash) {{ throw \"更新文件校验失败：$rel\" }}\r\n" +
             $"}}\r\n" +
+            "$manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $BackupRoot 'manifest.json') -Encoding UTF8\r\n" +
             $"$exe = Join-Path $InstallDir 'IptvDesktop.exe'\r\n" +
-            $"if (Test-Path $exe) {{ Start-Process -FilePath $exe -WorkingDirectory $InstallDir }}\r\n" +
-            $"try {{ Remove-Item -LiteralPath $TempRoot -Recurse -Force -ErrorAction SilentlyContinue }} catch {{}}\r\n";
+            "$dll = Join-Path $InstallDir 'IptvDesktop.dll'\r\n" +
+            "if ((-not (Test-Path -LiteralPath $exe)) -and (-not (Test-Path -LiteralPath $dll))) { throw '更新后缺少主程序文件' }\r\n" +
+            "$started = Start-Process -FilePath $exe -WorkingDirectory $InstallDir -PassThru\r\n" +
+            "Start-Sleep -Seconds 2\r\n" +
+            "if ($started.HasExited) { throw '更新后的主程序未能保持运行' }\r\n" +
+            "Remove-Item -LiteralPath $BackupRoot -Recurse -Force\r\n" +
+            "try { Remove-Item -LiteralPath $TempRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}\r\n" +
+            "exit 0\r\n" +
+            "} catch {\r\n" +
+            "    $failure = $_\r\n" +
+            "    foreach ($rel in $backedUp) {\r\n" +
+            "        $backup = Join-Path $BackupRoot $rel\r\n" +
+            "        $dst = Join-Path $InstallDir $rel\r\n" +
+            "        if (Test-Path -LiteralPath $backup) { Copy-Item -LiteralPath $backup -Destination $dst -Force }\r\n" +
+            "    }\r\n" +
+            "    foreach ($rel in $created) {\r\n" +
+            "        $dst = Join-Path $InstallDir $rel\r\n" +
+            "        if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Force -ErrorAction SilentlyContinue }\r\n" +
+            "    }\r\n" +
+            "    try { Remove-Item -LiteralPath $TempRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}\r\n" +
+            "    throw $failure\r\n" +
+            "}\r\n";
     }
 
     public static void LaunchUpdater(string extractedDir, string? installDir = null, int? currentPid = null)
@@ -477,14 +516,13 @@ public static class UpdateService
         Process.Start(psi);
     }
 
+    internal static string ResolveReleasePage(string? url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps &&
+        !string.IsNullOrEmpty(uri.Host) ? uri.AbsoluteUri : ReleasesPageUrl;
+
     public static void OpenReleasePage(string? url)
     {
-        var target = string.IsNullOrWhiteSpace(url) ? ReleasesPageUrl : url;
-        if (!Uri.TryCreate(target, UriKind.Absolute, out var uri)
-            || (uri.Scheme is not ("https" or "http")))
-        {
-            target = ReleasesPageUrl;
-        }
+        var target = ResolveReleasePage(url);
         Process.Start(new ProcessStartInfo
         {
             FileName = target,

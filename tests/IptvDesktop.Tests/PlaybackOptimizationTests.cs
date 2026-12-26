@@ -56,8 +56,8 @@ public class PlaybackOptimizationTests
 
         var results = new Dictionary<string, CheckResult>(StringComparer.OrdinalIgnoreCase)
         {
-            [flakyFast.Key] = new() { Status = CheckStatus.Online, LatencyMs = 40 },
-            [stableOnline.Key] = new() { Status = CheckStatus.Online, LatencyMs = 180 }
+            [flakyFast.LineKey] = new() { Status = CheckStatus.Online, LatencyMs = 40 },
+            [stableOnline.LineKey] = new() { Status = CheckStatus.Online, LatencyMs = 180 }
         };
 
         var tracker = new ChannelStabilityTracker();
@@ -67,11 +67,37 @@ public class PlaybackOptimizationTests
             new[] { primary, flakyFast, stableOnline },
             primary,
             new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-            c => results.GetValueOrDefault(c.Key),
+            c => results.GetValueOrDefault(c.LineKey),
             url => tracker.GetPenalty(url));
 
         Assert.NotNull(picked);
         Assert.Equal(stableOnline.Url, picked!.Url);
+    }
+
+    [Fact]
+    public void CatalogService_FindAlternateSource_AllowsSameUrlWithDifferentHeaders()
+    {
+        var primary = new Channel
+        {
+            Id = "c1",
+            Name = "CCTV-1",
+            Url = "https://a.example.com/live",
+            Headers = new Dictionary<string, string> { ["User-Agent"] = "one" }
+        };
+        var headerVariant = new Channel
+        {
+            Id = "c1",
+            Name = "CCTV-1 HD",
+            Url = primary.Url,
+            Headers = new Dictionary<string, string> { ["User-Agent"] = "two" }
+        };
+
+        var picked = CatalogService.FindAlternateSource(
+            new[] { primary, headerVariant }, primary,
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { primary.Url },
+            _ => new CheckResult { Status = CheckStatus.Online });
+
+        Assert.Same(headerVariant, picked);
     }
 
     [Fact]
@@ -99,7 +125,7 @@ public class PlaybackOptimizationTests
             var checker = new ChannelChecker(http, checkFile: checkFile);
             var controller = new CheckController(checker, () => false, (_, _, _) => { });
             var channel = new Channel { Id = "cctv1", Name = "CCTV-1", Url = "https://example.com/1.m3u8" };
-            controller.Results[channel.Key] = new CheckResult
+            controller.Results[channel.LineKey] = new CheckResult
             {
                 Status = CheckStatus.Timeout,
                 TimeShiftStatus = TimeShiftStatus.Limited,

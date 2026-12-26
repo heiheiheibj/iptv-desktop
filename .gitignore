@@ -11,6 +11,7 @@ vendor/
 
 # IDE / 工具数据
 .codebuddy/
+.tmp-test/
 
 # 本地临时诊断文件与安装包
 _*.log

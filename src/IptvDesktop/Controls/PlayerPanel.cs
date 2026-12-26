@@ -35,6 +35,7 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
     private bool _isRecording;
     private bool _recordConvertMp4;
     private int _timedRecordMinutes;
+    private DateTimeOffset? _scheduledEndUtc;
     private bool _isPaused;
     private bool _isMuted;
     private bool _isFullscreen;
@@ -60,7 +61,11 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
     public VideoView View { get; }
 
     public void SetRecordConvertMp4(bool enabled) => _recordConvertMp4 = enabled;
-    public void SetTimedRecordMinutes(int minutes) => _timedRecordMinutes = Math.Max(0, minutes);
+    public void SetTimedRecordMinutes(int minutes, DateTimeOffset? scheduledEndUtc = null)
+    {
+        _timedRecordMinutes = Math.Max(0, minutes);
+        _scheduledEndUtc = scheduledEndUtc;
+    }
 
     public void SetRecordingState(bool recording, TimeSpan elapsed)
     {
@@ -466,7 +471,11 @@ public sealed class PlayerPanel : UserControl, Theme.IThemeAware, Theme.IThemeMa
         _recordMenu.Items.Add("打开录像文件夹", null, (_, _) => OpenRecordingsFolderRequested?.Invoke(this, EventArgs.Empty));
         _recordMenu.Items.Add("更改录像保存目录…", null, (_, _) => ChangeRecordingFolderRequested?.Invoke(this, EventArgs.Empty));
 
-        var timedMenu = new ToolStripMenuItem("定时停录");
+        var timedMenu = new ToolStripMenuItem(_scheduledEndUtc is { } end
+            ? $"按预约时间停录（{end.LocalDateTime:MM-dd HH:mm:ss}）" : "定时停录")
+        {
+            Enabled = !_scheduledEndUtc.HasValue
+        };
         foreach (var (mins, label) in new (int Mins, string Label)[]
         {
             (0, "不定时（手动停止）"),

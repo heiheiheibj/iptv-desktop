@@ -11,8 +11,10 @@ public sealed record OllamaTagsStatus(bool IsRunning, IReadOnlyList<string> Mode
 public static class OllamaLauncher
 {
     public const string DownloadUrl = "https://ollama.com/download";
+    public const string InstallerDownloadUrl = "https://ollama.com/download/OllamaSetup.exe";
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromMilliseconds(1500);
     private static readonly TimeSpan StartupWaitTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan InstallWaitTimeout = TimeSpan.FromMinutes(10);
 
     public static bool IsInstalled => !string.IsNullOrEmpty(FindOllamaExecutable());
 
@@ -28,6 +30,96 @@ public static class OllamaLauncher
         {
             AppLog.Warn($"[Translate] 打开 Ollama 下载页面失败：{ex.Message}");
             return false;
+        }
+    }
+
+    /// <summary>
+    /// 下载官方 Windows 安装程序并等待用户完成安装。安装程序按当前用户安装，通常不需要管理员权限。
+    /// </summary>
+    public static async Task<bool> DownloadAndInstallAsync(
+        IProgress<string>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "IptvDesktop", "OllamaSetup");
+        Directory.CreateDirectory(tempRoot);
+        var installerPath = Path.Combine(tempRoot, $"OllamaSetup-{Guid.NewGuid():N}.exe");
+
+        try
+        {
+            progress?.Report("正在下载 Ollama 安装程序…");
+            using var client = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+            using var response = await client.GetAsync(
+                InstallerDownloadUrl,
+                HttpCompletionOption.ResponseHeadersRead,
+                cancellationToken).ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+
+            await using (var input = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false))
+            await using (var output = new FileStream(installerPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                var buffer = new byte[128 * 1024];
+                long total = 0;
+                var length = response.Content.Headers.ContentLength;
+                int read;
+                while ((read = await input.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false)) > 0)
+                {
+                    await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                    total += read;
+                    if (length is > 0)
+                        progress?.Report($"正在下载 Ollama 安装程序… {total * 100 / length.Value}%");
+                }
+            }
+
+            progress?.Report("正在安装 Ollama，请按安装程序提示完成…");
+            using var installer = Process.Start(new ProcessStartInfo(installerPath)
+            {
+                UseShellExecute = true,
+                WorkingDirectory = tempRoot
+            });
+            if (installer is null)
+                return false;
+
+            using var installCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            installCts.CancelAfter(InstallWaitTimeout);
+            await installer.WaitForExitAsync(installCts.Token).ConfigureAwait(false);
+            if (installer.ExitCode != 0)
+            {
+                AppLog.Warn($"[Translate] Ollama 安装程序退出码：{installer.ExitCode}");
+                return false;
+            }
+
+            var deadline = Environment.TickCount64 + 30_000;
+            while (Environment.TickCount64 < deadline && !cancellationToken.IsCancellationRequested)
+            {
+                if (IsInstalled)
+                {
+                    AppLog.Info("[Translate] Ollama 安装完成");
+                    return true;
+                }
+                await Task.Delay(500, cancellationToken).ConfigureAwait(false);
+            }
+            return IsInstalled;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"[Translate] 下载或安装 Ollama 失败：{ex.Message}");
+            return false;
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(installerPath))
+                    File.Delete(installerPath);
+            }
+            catch
+            {
+                // 安装程序可能仍由 Windows Shell 持有，清理失败不影响安装结果。
+            }
         }
     }
 
@@ -56,6 +148,78 @@ public static class OllamaLauncher
             return false;
         }
     }
+
+    /// <summary>使用已安装的 Ollama 命令行拉取模型，并在完成后返回退出结果。</summary>
+    public static async Task<bool> PullModelAsync(
+        string modelName,
+        IProgress<string>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        var sanitized = SanitizeModelName(modelName);
+        var exe = FindOllamaCliExecutable();
+        if (string.IsNullOrWhiteSpace(sanitized) || string.IsNullOrEmpty(exe))
+            return false;
+
+        try
+        {
+            progress?.Report($"正在下载 Ollama 模型 {sanitized}，首次下载可能需要几分钟…");
+            var psi = new ProcessStartInfo(exe)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = System.Text.Encoding.UTF8,
+                StandardErrorEncoding = System.Text.Encoding.UTF8
+            };
+            psi.ArgumentList.Add("pull");
+            psi.ArgumentList.Add(sanitized);
+            using var process = Process.Start(psi);
+            if (process is null)
+                return false;
+
+            var outputTask = ReadPullOutputAsync(process.StandardOutput, progress, cancellationToken);
+            var errorTask = ReadPullOutputAsync(process.StandardError, progress, cancellationToken);
+            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+            await Task.WhenAll(outputTask, errorTask).ConfigureAwait(false);
+            if (process.ExitCode == 0)
+            {
+                AppLog.Info($"[Translate] Ollama 模型已下载：{sanitized}");
+                return true;
+            }
+
+            AppLog.Warn($"[Translate] Ollama 模型下载失败，退出码：{process.ExitCode}");
+            return false;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"[Translate] Ollama 模型下载失败：{ex.Message}");
+            return false;
+        }
+    }
+
+    private static async Task ReadPullOutputAsync(
+        StreamReader reader,
+        IProgress<string>? progress,
+        CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            var line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+            if (line is null)
+                return;
+            if (!string.IsNullOrWhiteSpace(line))
+                progress?.Report(line.Trim());
+        }
+    }
+
+    private static string SanitizeModelName(string modelName) => new(
+        (modelName ?? string.Empty).Trim().Where(ch =>
+            char.IsLetterOrDigit(ch) || ch is ':' or '-' or '_' or '.' or '/').ToArray());
 
     public static bool HasConfiguredModel(IReadOnlyList<string> installedModels, string? configuredModel)
     {
@@ -213,6 +377,8 @@ public static class OllamaLauncher
         {
             candidates.Add(Path.Combine(localAppData, "Programs", "Ollama", "ollama app.exe"));
             candidates.Add(Path.Combine(localAppData, "Programs", "Ollama", "ollama.exe"));
+            candidates.Add(Path.Combine(localAppData, "Ollama", "ollama app.exe"));
+            candidates.Add(Path.Combine(localAppData, "Ollama", "ollama.exe"));
         }
         if (!string.IsNullOrWhiteSpace(programFiles))
         {
@@ -230,6 +396,28 @@ public static class OllamaLauncher
             }
         }
 
+        return candidates.FirstOrDefault(File.Exists);
+    }
+
+    public static string? FindOllamaCliExecutable()
+    {
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        var candidates = new List<string>();
+        if (!string.IsNullOrWhiteSpace(localAppData))
+        {
+            candidates.Add(Path.Combine(localAppData, "Programs", "Ollama", "ollama.exe"));
+            candidates.Add(Path.Combine(localAppData, "Ollama", "ollama.exe"));
+        }
+        if (!string.IsNullOrWhiteSpace(programFiles))
+            candidates.Add(Path.Combine(programFiles, "Ollama", "ollama.exe"));
+
+        var pathEnv = Environment.GetEnvironmentVariable("PATH");
+        if (!string.IsNullOrWhiteSpace(pathEnv))
+        {
+            foreach (var dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                candidates.Add(Path.Combine(dir, "ollama.exe"));
+        }
         return candidates.FirstOrDefault(File.Exists);
     }
 

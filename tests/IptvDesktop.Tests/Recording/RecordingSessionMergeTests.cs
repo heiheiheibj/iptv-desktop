@@ -337,12 +337,15 @@ public class RecordingSessionMergeTests
         using var panel = new PlayerPanel();
         using var controller = new RecordingController(owner, panel, (_, _, _) => { });
         controller.SetTimedStopMinutes(18);
-        Assert.NotNull(GetPrivate<TimeSpan?>(controller, "_timedStopDuration"));
+        var timer = Assert.IsType<RecordingStopTimer>(GetPrivate<RecordingStopTimer>(controller, "_stopTimer"));
+        Assert.Equal(18, timer.PresetMinutes);
 
         var result = controller.Stop(silentIfIdle: true);
 
         Assert.Null(result);
-        Assert.Null(GetPrivate<TimeSpan?>(controller, "_timedStopDuration"));
+        Assert.Equal(0, timer.PresetMinutes);
+        Assert.Null(timer.Duration);
+        Assert.Null(timer.PlannedEndUtc);
         Assert.Null(GetPrivate<object>(controller, "_scheduledCompletionCallback"));
         Assert.Null(GetPrivate<object>(controller, "_resumeCompletionCallback"));
     }

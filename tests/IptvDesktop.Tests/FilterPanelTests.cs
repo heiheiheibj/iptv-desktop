@@ -1,11 +1,53 @@
 using System.Reflection;
 using System.Windows.Forms;
 using IptvDesktop.Controls;
+using IptvDesktop.Models;
+using IptvDesktop.UI;
 
 namespace IptvDesktop.Tests;
 
 public class FilterPanelTests
 {
+    [Fact]
+    public void SetOptions_PinsCountriesThenUsesPinyinAndPreservesChecks()
+    {
+        using var panel = new FilterPanel();
+        string[] expected = ["中国大陆地区", "中国香港", "中国澳门", "中国台湾", "美国", "日本",
+            "韩国", "英国", "法国", "俄罗斯", "阿根廷", "澳大利亚", "巴西", "德国", "加拿大", "新加坡", "意大利"];
+        panel.SetOptions(expected.Reverse().Append("日本"), [], []);
+        var list = Assert.IsType<CheckedListBox>(typeof(FilterPanel)
+            .GetField("_countries", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(panel));
+        Assert.Equal(expected, list.Items.Cast<string>());
+        panel.ApplyStatisticsFilter("country", "中国澳门");
+        panel.SetOptions(["新加坡", "德国", "中国澳门", "中国大陆地区", "英国"], [], []);
+        Assert.Equal(new[] { "中国大陆地区", "中国澳门", "英国", "德国", "新加坡" }, list.Items.Cast<string>());
+        Assert.Equal("中国澳门", Assert.Single(panel.GetCriteria().Countries));
+    }
+
+    [Fact]
+    public void SummaryCard_ClickFiltersByMostFrequentCategoryAndResetsLatency()
+    {
+        using var panel = new FilterPanel();
+        panel.SetOptions(["中国大陆地区"], ["Movies", "News"], ["中文"]);
+        var latency = Assert.IsType<ComboBox>(typeof(FilterPanel)
+            .GetField("_latency", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(panel));
+        latency.SelectedIndex = 1;
+        panel.SetStatusFilter("在线", notify: false);
+        var catalog = new Catalog { Summary = new CatalogSummary { ByCategory = { ["电影"] = 1, ["新闻"] = 2 } } };
+        using var dialog = new SummaryDialog(catalog, "", panel.ApplyStatisticsFilter);
+        var root = Assert.IsType<TableLayoutPanel>(dialog.Controls[0]);
+        var cards = Assert.IsType<TableLayoutPanel>(root.GetControlFromPosition(0, 0));
+        var category = Assert.IsType<Panel>(cards.GetControlFromPosition(2, 0));
+        typeof(Control).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(category.Controls[0], [EventArgs.Empty]);
+
+        var criteria = panel.GetCriteria();
+        Assert.Equal("新闻", Assert.Single(criteria.Categories));
+        Assert.Empty(criteria.Countries);
+        Assert.Null(criteria.LatencyMax);
+        Assert.False(criteria.OnlyOnline);
+    }
+
     [Fact]
     public void SetOptions_TranslatesCategoriesToChinese()
     {

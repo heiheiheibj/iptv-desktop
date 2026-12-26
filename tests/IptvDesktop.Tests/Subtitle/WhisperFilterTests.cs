@@ -70,33 +70,34 @@ public class WhisperFilterTests
         Assert.Equal("cpu", opts.Speech.AccelerationMode);
         Assert.False(opts.Speech.StreamingPreview);
         Assert.Equal(1800, opts.Speech.MinSpeechMs);
+    }
 
-        // When disabled during first-launch fallback, IsSubtitleFeatureAvailable must return false safely
-        var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
-        var baseModel = Path.Combine(repoRoot, "Models", "ggml-base.en.bin");
-        if (File.Exists(baseModel))
-        {
-            opts.Speech.ModelPath = baseModel;
-            opts.Speech.Enabled = true;
-            Assert.True(SubtitleOptions.IsSubtitleFeatureAvailable(opts));
-            opts.Speech.Enabled = false;
-            Assert.False(SubtitleOptions.IsSubtitleFeatureAvailable(opts));
-            Assert.True(SubtitleOptions.HasSubtitleAssets(opts));
-        }
+    [IntegrationFact("ggml-base.en.bin")]
+    [Trait("Category", "Integration")]
+    public void BaseModel_FeatureAvailabilityRespectsSpeechToggle()
+    {
+        var opts = new SubtitleOptions();
+        opts.Speech.ModelPath = Path.Combine(IntegrationFactAttribute.Root, "Models", "ggml-base.en.bin");
+        opts.Speech.Enabled = true;
+        Assert.True(SubtitleOptions.IsSubtitleFeatureAvailable(opts));
+        opts.Speech.Enabled = false;
+        Assert.False(SubtitleOptions.IsSubtitleFeatureAvailable(opts));
+        Assert.True(SubtitleOptions.HasSubtitleAssets(opts));
     }
 
     [Fact]
-    public async Task CantoneseModel_NormalizesAndLoadsCleanlyWithYue()
+    public void CantoneseLanguage_NormalizesAliases()
     {
         Assert.Equal("yue", SubtitleOptions.NormalizeLanguage("yue"));
         Assert.Equal("yue", SubtitleOptions.NormalizeLanguage("cantonese"));
         Assert.Equal("粤语", SubtitleOptions.GetLanguageDisplayName("yue"));
+    }
 
-        var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
-        var yueModel = Path.Combine(repoRoot, "Models", "ggml-small-cantonese.bin");
-        if (!File.Exists(yueModel))
-            return;
-
+    [IntegrationFact("ggml-small-cantonese.bin")]
+    [Trait("Category", "Integration")]
+    public async Task CantoneseModel_LoadsAndRecognizesWithYue()
+    {
+        var yueModel = Path.Combine(IntegrationFactAttribute.Root, "Models", "ggml-small-cantonese.bin");
         var opts = new SubtitleOptions();
         opts.Speech.Language = "yue";
         opts.Speech.CantoneseModelPath = yueModel;

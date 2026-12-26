@@ -10,6 +10,22 @@ namespace IptvDesktop.Tests;
 public class UpdateServiceTests
 {
     [Theory]
+    [InlineData("http://example.test/releases")]
+    [InlineData("file:///C:/app.exe")]
+    [InlineData("//example.test/release")]
+    [InlineData("invalid")]
+    [InlineData(null)]
+    public void ReleasePage_RejectsNonHttpsAndFallsBackToOfficialPage(string? target)
+    {
+        Assert.Equal(UpdateService.ReleasesPageUrl, UpdateService.ResolveReleasePage(target));
+        Assert.Equal("https", new Uri(UpdateService.ReleasesPageUrl).Scheme);
+    }
+
+    [Fact]
+    public void ReleasePage_AcceptsHttps() =>
+        Assert.Equal("https://example.test/releases/v1", UpdateService.ResolveReleasePage("HTTPS://example.test/releases/v1"));
+
+    [Theory]
     [InlineData("v1.12.7", true, 1, 12, 7)]
     [InlineData("V1.12.6", true, 1, 12, 6)]
     [InlineData("1.13.0", true, 1, 13, 0)]
@@ -207,6 +223,24 @@ public class UpdateServiceTests
         Assert.Contains(@"'D:\iptv\publish\IPTV-完整翻译版'", script);
         Assert.Contains("Wait-Process -Id $TargetPid", script);
         Assert.Contains("Start-Process -FilePath $exe", script);
+    }
+
+    [Fact]
+    public void BuildUpdaterScript_HasBalancedRollbackTryCatchAndRestoresFiles()
+    {
+        var script = UpdateService.BuildUpdaterScript(
+            @"C:\Temp\extracted",
+            @"D:\iptv\install",
+            targetPid: 4242,
+            tempRoot: @"C:\Temp\update");
+
+        Assert.Contains("exit 0\r\n} catch", script);
+        Assert.Contains("try {\r\ntry { Wait-Process", script);
+        Assert.Contains("$backedUp += $rel", script);
+        Assert.Contains("foreach ($rel in $backedUp)", script);
+        Assert.Contains("Copy-Item -LiteralPath $backup -Destination $dst -Force", script);
+        Assert.Contains("foreach ($rel in $created)", script);
+        Assert.Contains("Remove-Item -LiteralPath $dst -Force", script);
     }
 
     private sealed class StubHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler

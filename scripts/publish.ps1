@@ -1,18 +1,27 @@
 ﻿param(
     [ValidateSet('All', 'Lite', 'Subtitle', 'Full', 'Patch')]
-    [string]$Variant = 'All'
+    [string]$Variant = 'All',
+    [ValidatePattern('^[a-zA-Z0-9_-]+$')]
+    [string]$OutputName,
+    [switch]$NoRestore
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $project = Join-Path $root 'src\IptvDesktop\IptvDesktop.csproj'
 $publishRoot = Join-Path $root 'publish'
-$stage = Join-Path $publishRoot '_stage'
+$seedStore = Join-Path $publishRoot 'logo-seed-store'
+if ($OutputName) {
+    $publishRoot = Join-Path $publishRoot $OutputName
+    if (Test-Path -LiteralPath $publishRoot) { throw "独立发布目录已存在：$publishRoot" }
+    New-Item -ItemType Directory -Path $publishRoot | Out-Null
+}
+$runId = [guid]::NewGuid().ToString('N')
+$stage = Join-Path $publishRoot "_stage-$runId"
+$patchStage = Join-Path $publishRoot "_patch-$runId"
 $liteOut = Join-Path $publishRoot 'IPTV-纯净版'
 $subtitleOut = Join-Path $publishRoot 'IPTV-字幕版'
 $fullOut = Join-Path $publishRoot 'IPTV-完整翻译版'
-$addonOut = Join-Path $publishRoot 'IPTV-日韩语字幕扩展包'
-$seedStore = Join-Path $publishRoot 'logo-seed-store'
 $logoSeedSrc = Join-Path $env:LOCALAPPDATA 'IptvDesktop\v1\logos'
 $zip = Join-Path $root 'vendor\vlc-3.0.24-win64.zip'
 $vlc = Join-Path $root 'vendor\vlc'
@@ -47,55 +56,76 @@ if ($runningIptv) {
     throw "检测到正在运行的 IptvDesktop.exe（PID: $pids），请先完全关闭播放器后再执行发布脚本。"
 }
 
-# 清理旧版 publish\app 与本次待重建目录（路径统一加双引号，避免工作区含空格时 rd 误拆参）
-foreach ($dir in @((Join-Path $publishRoot 'app'), $stage)) {
-    if (Test-Path $dir) { & cmd.exe /c "rd /s /q `"$dir`"" }
-}
-if ($Variant -in @('All', 'Lite') -and (Test-Path $liteOut)) { & cmd.exe /c "rd /s /q `"$liteOut`"" }
-if ($Variant -in @('All', 'Subtitle')) {
-    foreach ($dir in @($subtitleOut, $addonOut)) {
-        if (Test-Path $dir) { & cmd.exe /c "rd /s /q `"$dir`"" }
+# 临时目录和成品目录均限定为本次发布根目录下的直接子目录。
+function Assert-PublishDirectory {
+    param([string]$Path)
+    $full = [IO.Path]::GetFullPath($Path)
+    if ([IO.Path]::GetDirectoryName($full) -ne [IO.Path]::GetFullPath($publishRoot) -or
+        $full -notin @($stage, $patchStage, $liteOut, $subtitleOut, $fullOut)) {
+        throw "发布路径超出预期范围：$full"
+    }
+    if ((Test-Path -LiteralPath $full) -and
+        ((Get-Item -LiteralPath $full -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "发布路径不能为链接：$full"
     }
 }
-if ($Variant -in @('All', 'Full') -and (Test-Path $fullOut)) { & cmd.exe /c "rd /s /q `"$fullOut`"" }
+
+function Assert-PublishFiles {
+    param([string]$Directory, [string[]]$Files)
+    foreach ($file in $Files) {
+        $path = Join-Path $Directory $file
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -eq 0) {
+            throw "发布产物缺失或为空：$path"
+        }
+    }
+}
+
+function Assert-Edition {
+    param([string]$Directory, [switch]$WithSubtitles)
+    Assert-PublishFiles $Directory ($requiredPublishFiles + @(
+        'vlc\libvlc.dll', 'vlc\libvlccore.dll', 'vlc\plugins\access\libhttp_plugin.dll',
+        'vlc\plugins\access\libhttps_plugin.dll', 'vlc\plugins\audio_output\libamem_plugin.dll',
+        'data\index.m3u', 'Resources\country-language-map.json'
+    ))
+    if (Test-Path -LiteralPath (Join-Path $Directory 'vlc\plugins\plugins')) {
+        throw "VLC 插件目录重复嵌套：$Directory"
+    }
+    if (-not (Get-ChildItem -LiteralPath (Join-Path $Directory 'themes') -Filter '*.json' -File |
+            Where-Object { $_.Length -gt 0 } | Select-Object -First 1)) {
+        throw "缺少主题文件：$Directory"
+    }
+    if ($seedCount -gt 0) { Assert-PublishFiles $Directory @('logos-seed.zip') }
+    if ($WithSubtitles) {
+        Assert-PublishFiles $Directory @('Config\subtitle.json', 'Whisper.net.dll',
+            'runtimes\win-x64\whisper.dll', 'runtimes\win-x64\ggml-whisper.dll',
+            'runtimes\win-x64\ggml-base-whisper.dll', 'runtimes\win-x64\ggml-cpu-whisper.dll')
+        $models = Join-Path $Directory 'Models'
+        if (-not (Test-Path -LiteralPath $models -PathType Container) -or
+            (Get-ChildItem -LiteralPath $models -Force | Select-Object -First 1)) {
+            throw "字幕版和完整版应包含空 Models 目录：$Directory"
+        }
+    } else {
+        foreach ($sub in @('Config', 'Models', 'runtimes')) {
+            if (Test-Path -LiteralPath (Join-Path $Directory $sub)) { throw "纯净版包含额外目录：$sub" }
+        }
+    }
+    Write-Host "已验证自包含多文件发布目录 $Directory"
+}
 
 Write-Host 'Publishing self-contained multi-file app to stage (runtime DLLs as separate files for small DLL-only patches)...'
-& dotnet publish $project -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -p:IncludeNativeLibrariesForSelfExtract=false -o $stage
+$publishArgs = @('publish', $project, '-c', 'Release', '-o', $stage)
+if ($NoRestore) { $publishArgs += '--no-restore' }
+# win-x64、自包含、多文件均从 IptvDesktop.csproj 继承。
+& dotnet @publishArgs
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed: $LASTEXITCODE" }
 
-# 剥离 stage 里的 Models/runtimes/Config，保证 stage 是纯粹基座
-foreach ($sub in @('Models', 'runtimes', 'Config')) {
-    $p = Join-Path $stage $sub
-    if (Test-Path $p) { & cmd.exe /c "rd /s /q `"$p`"" }
-}
-
+$requiredPublishFiles = @('IptvDesktop.exe', 'IptvDesktop.dll', 'IptvDesktop.deps.json',
+    'IptvDesktop.runtimeconfig.json', 'hostfxr.dll', 'hostpolicy.dll', 'coreclr.dll',
+    'System.Private.CoreLib.dll', 'System.Windows.Forms.dll', 'LibVLCSharp.dll', 'LibVLCSharp.WinForms.dll')
+Assert-PublishFiles $stage $requiredPublishFiles
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-$themesSrc = Join-Path $root 'themes'
-if (Test-Path $themesSrc) {
-    $themesOut = Join-Path $stage 'themes'
-    New-Item -ItemType Directory -Path $themesOut -Force | Out-Null
-    Copy-Item (Join-Path $themesSrc '*') $themesOut -Force
-}
-
 if ($Variant -ne 'Patch') {
-    if (-not (Test-Path (Join-Path $vlc 'libvlc.dll'))) {
-        throw "缺少关键运行库：$vlc\libvlc.dll（请先确认 vendor\vlc 或 vlc-3.0.24-win64.zip 完整），已中止构建以免产出无播放器残次包。"
-    }
-    $vlcOut = Join-Path $stage 'vlc'
-    New-Item -ItemType Directory -Path $vlcOut -Force | Out-Null
-    Copy-Item (Join-Path $vlc 'libvlc.dll') $vlcOut -Force
-    Copy-Item (Join-Path $vlc 'libvlccore.dll') $vlcOut -Force
-    Copy-Item (Join-Path $vlc 'plugins') (Join-Path $vlcOut 'plugins') -Recurse -Force
-
-    $m3uSrc = Join-Path $root 'data\index.m3u'
-    if (Test-Path $m3uSrc) {
-        $dataOut = Join-Path $stage 'data'
-        New-Item -ItemType Directory -Path $dataOut -Force | Out-Null
-        Copy-Item $m3uSrc (Join-Path $dataOut 'index.m3u') -Force
-        Write-Host ("Bundled M3U: {0:N1} MB" -f ((Get-Item $m3uSrc).Length / 1MB))
-    }
-
     Write-Host 'Bundling logo seed cache into stage...'
     if (Test-Path $logoSeedSrc) {
         Get-ChildItem $logoSeedSrc -Filter '*.img' | ForEach-Object {
@@ -122,55 +152,36 @@ if ($Variant -ne 'Patch') {
 function Copy-StageToTarget {
     param([string]$TargetDir)
 
-    New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
-    & robocopy $stage $TargetDir /MIR /R:3 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
-    if ($LASTEXITCODE -ge 8) {
-        throw "robocopy failed for $TargetDir (exit code $LASTEXITCODE)"
+    Assert-PublishDirectory $TargetDir
+    if (Test-Path -LiteralPath $TargetDir) {
+        Remove-Item -LiteralPath $TargetDir -Recurse -Force
     }
+    New-Item -ItemType Directory -Path $TargetDir | Out-Null
+    Get-ChildItem -LiteralPath $stage | Where-Object { $_.Name -notin @('Config', 'Models', 'runtimes') } |
+        Copy-Item -Destination $TargetDir -Recurse -Force
 }
 
 function Copy-SubtitleBundle {
-    param(
-        [string]$TargetDir
-    )
-
+    param([string]$TargetDir)
     Copy-StageToTarget -TargetDir $TargetDir
-
-    $cfgSrc = Join-Path $root 'Config'
-    if (Test-Path $cfgSrc) {
-        Copy-Item $cfgSrc (Join-Path $TargetDir 'Config') -Recurse -Force
-    }
-
-    # 模型文件不再随发布包分发，只保留空的 Models 目录结构。
-    # 用户从 GitHub Release 单独下载 ggml-*.bin 后放入该目录即可启用字幕。
-    $modelsOut = Join-Path $TargetDir 'Models'
-    New-Item -ItemType Directory -Force -Path $modelsOut | Out-Null
-    Write-Host "Prepared empty Models directory -> $TargetDir"
-
-    foreach ($runtime in @(
-        @{ Package = 'whisper.net.runtime'; RelTarget = 'runtimes\win-x64'; Label = 'Whisper CPU win-x64 DLLs'; Required = $true },
-        @{ Package = 'whisper.net.runtime.vulkan'; RelTarget = 'runtimes\vulkan\win-x64'; Label = 'Whisper Vulkan GPU win-x64 DLLs'; Required = $false }
-    )) {
-        $pkgDir = Get-ChildItem (Join-Path $env:USERPROFILE ".nuget\packages\$($runtime.Package)") -Directory -ErrorAction SilentlyContinue |
-            Sort-Object Name -Descending |
-            Select-Object -First 1
-        $srcDir = if ($pkgDir) { Join-Path $pkgDir.FullName 'build\win-x64' } else { $null }
-        if ($srcDir -and (Test-Path (Join-Path $srcDir 'whisper.dll'))) {
-            $dstDir = Join-Path $TargetDir $runtime.RelTarget
-            New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
-            Copy-Item (Join-Path $srcDir '*.dll') $dstDir -Force
-            Write-Host "Bundled $($runtime.Label) -> $TargetDir"
-        } elseif ($runtime.Required) {
-            throw "缺少关键原生运行库 $($runtime.Package)（whisper.dll），请先执行 dotnet restore。"
-        } else {
-            Write-Warning "可选 GPU 运行库 $($runtime.Package) 未找到，跳过 Vulkan 加速库打包。"
+    Copy-Item -LiteralPath (Join-Path $stage 'Config') -Destination $TargetDir -Recurse
+    New-Item -ItemType Directory -Path (Join-Path $TargetDir 'Models') | Out-Null
+    # 使用本项目实际还原的版本，避免从全局 NuGet 缓存挑选了其他版本。
+    foreach ($relative in @('runtimes\win-x64', 'runtimes\vulkan\win-x64')) {
+        $from = Join-Path $stage $relative
+        if (Test-Path -LiteralPath (Join-Path $from 'whisper.dll')) {
+            $to = Join-Path $TargetDir $relative
+            New-Item -ItemType Directory -Path $to -Force | Out-Null
+            Get-ChildItem -LiteralPath $from -Filter '*.dll' -File | Copy-Item -Destination $to
         }
     }
+    Assert-Edition $TargetDir -WithSubtitles
 }
 
 if ($Variant -in @('All', 'Lite')) {
     Write-Host "Creating Lite edition -> $liteOut"
     Copy-StageToTarget -TargetDir $liteOut
+    Assert-Edition $liteOut
 }
 
 if ($Variant -in @('All', 'Subtitle')) {
@@ -190,8 +201,6 @@ if ($Variant -in @('All', 'Full')) {
 $appVersion = ($csprojXml.Project.PropertyGroup | ForEach-Object { $_.Version } | Where-Object { $_ } | Select-Object -First 1)
 if ([string]::IsNullOrWhiteSpace($appVersion)) { $appVersion = '1.0.0' }
 $patchZip = Join-Path $publishRoot "IptvDesktop-v$appVersion-Patch-win-x64.zip"
-$patchStage = Join-Path $publishRoot '_patch_stage'
-if (Test-Path $patchStage) { & cmd.exe /c "rd /s /q `"$patchStage`"" }
 if (Test-Path $patchZip) { Remove-Item $patchZip -Force }
 New-Item -ItemType Directory -Force -Path $patchStage | Out-Null
 foreach ($lightFile in @('IptvDesktop.dll', 'IptvDesktop.deps.json', 'IptvDesktop.runtimeconfig.json')) {
@@ -213,6 +222,8 @@ $patchConfigSrc = Join-Path $root 'Config'
 if (Test-Path $patchConfigSrc) {
     Copy-Item $patchConfigSrc (Join-Path $patchStage 'Config') -Recurse -Force
 }
+Assert-PublishFiles $patchStage @('IptvDesktop.dll', 'IptvDesktop.deps.json',
+    'IptvDesktop.runtimeconfig.json', 'Config\subtitle.json', 'Resources\country-language-map.json')
 [System.IO.Compression.ZipFile]::CreateFromDirectory(
     $patchStage,
     $patchZip,
@@ -220,7 +231,8 @@ if (Test-Path $patchConfigSrc) {
     $false)
 $patchSizeMB = [math]::Round(((Get-Item $patchZip).Length) / 1MB, 1)
 Write-Host ("Created small patch package -> {0} ({1} MB)" -f $patchZip, $patchSizeMB)
-if (Test-Path $patchStage) { & cmd.exe /c "rd /s /q `"$patchStage`"" }
-
-if (Test-Path $stage) { & cmd.exe /c "rd /s /q `"$stage`"" }
+foreach ($dir in @($patchStage, $stage)) {
+    Assert-PublishDirectory $dir
+    Remove-Item -LiteralPath $dir -Recurse -Force
+}
 Write-Host 'Publish completed.'

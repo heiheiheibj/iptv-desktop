@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+
 namespace IptvDesktop.Services;
 
 public enum PlaybackHealthState
@@ -29,7 +31,7 @@ public readonly record struct PlaybackSnapshot(
 /// <summary>
 /// 跟踪播放器生命周期与帧/流量推进状态，识别“假暂停”（缓冲卡顿、静默断流、连接超时、直播流结束）并输出可读故障信息。
 /// </summary>
-public sealed class PlaybackHealthTracker
+public sealed partial class PlaybackHealthTracker
 {
     private static readonly TimeSpan ConnectSlowThreshold = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan BufferingFaultDelay = TimeSpan.FromSeconds(1.2);
@@ -60,9 +62,12 @@ public sealed class PlaybackHealthTracker
     private DateTime _recentLogUtc;
 
     public PlaybackStatusInfo? CurrentStatus => _lastEmitted;
+    public bool PlaybackConfirmed { get; private set; }
 
     public PlaybackStatusInfo BeginPlay(string channelName, DateTime utcNow)
     {
+        _lastEmitted = null;
+        PlaybackConfirmed = false;
         _channelName = channelName;
         _state = PlaybackHealthState.Connecting;
         _hasRenderedProgress = false;
@@ -90,6 +95,7 @@ public sealed class PlaybackHealthTracker
 
     public PlaybackStatusInfo? Stop()
     {
+        PlaybackConfirmed = false;
         _channelName = null;
         _state = PlaybackHealthState.Idle;
         _hasRenderedProgress = false;
@@ -118,9 +124,10 @@ public sealed class PlaybackHealthTracker
 
     public PlaybackStatusInfo? OnPlaying(DateTime utcNow)
     {
-        if (_channelName is null)
+        if (_channelName is null || _state is PlaybackHealthState.Ended or PlaybackHealthState.Error)
             return null;
 
+        PlaybackConfirmed = true;
         _isBuffering = false;
         _bufferingSinceUtc = null;
         _lastProgressUtc = utcNow;
@@ -182,9 +189,11 @@ public sealed class PlaybackHealthTracker
         if (timeMs > 0)
             _lastTimeMs = timeMs;
 
-        if (!advanced && _hasRenderedProgress)
+        if (!advanced)
             return null;
 
+        PlaybackConfirmed = true;
+        _recentLogDetail = null;
         _hasRenderedProgress = true;
         _isBuffering = false;
         _bufferingSinceUtc = null;
@@ -210,7 +219,7 @@ public sealed class PlaybackHealthTracker
 
     public PlaybackStatusInfo? OnEndReached(DateTime utcNow, bool isNetworkAvailable)
     {
-        if (_channelName is null)
+        if (_channelName is null || _state is PlaybackHealthState.Ended or PlaybackHealthState.Error)
             return null;
 
         _isBuffering = false;
@@ -240,7 +249,7 @@ public sealed class PlaybackHealthTracker
 
     public PlaybackStatusInfo? OnEncounteredError(DateTime utcNow, bool isNetworkAvailable)
     {
-        if (_channelName is null)
+        if (_channelName is null || _state is PlaybackHealthState.Ended or PlaybackHealthState.Error)
             return null;
 
         _isBuffering = false;
@@ -296,6 +305,12 @@ public sealed class PlaybackHealthTracker
                 IsFatal: false));
         }
 
+        // 最后一次轮询可能既拿到累计帧数又拿到错误状态，不能用尾帧掩盖终止原因。
+        if (snapshot.PlayerState == PlaybackHealthState.Error)
+            return OnEncounteredError(utcNow, isNetworkAvailable);
+        if (snapshot.PlayerState == PlaybackHealthState.Ended)
+            return OnEndReached(utcNow, isNetworkAvailable);
+
         var readIncreased = _hasStatsBaseline && snapshot.ReadBytes > _lastReadBytes;
         if (!_hasStatsBaseline || readIncreased)
         {
@@ -321,6 +336,8 @@ public sealed class PlaybackHealthTracker
 
         if (renderProgressed)
         {
+            PlaybackConfirmed = true;
+            _recentLogDetail = null;
             _hasRenderedProgress = true;
             _isBuffering = false;
             _bufferingSinceUtc = null;
@@ -330,12 +347,6 @@ public sealed class PlaybackHealthTracker
                 PlaybackHealthState.Playing,
                 $"正在播放：{_channelName}"));
         }
-
-        if (snapshot.PlayerState == PlaybackHealthState.Error)
-            return OnEncounteredError(utcNow, isNetworkAvailable);
-
-        if (snapshot.PlayerState == PlaybackHealthState.Ended)
-            return OnEndReached(utcNow, isNetworkAvailable);
 
         if (snapshot.PlayerState == PlaybackHealthState.Paused)
             return OnPaused(utcNow);
@@ -394,36 +405,35 @@ public sealed class PlaybackHealthTracker
         return null;
     }
 
+    // 限定状态码上下文，避免把缓存时长、URL、端口和线路编号中的数字当成 HTTP 错误。
+    [GeneratedRegex(@"\b(?:http(?:/\d+(?:\.\d+)?)?(?:\s+(?:stream|response|status|code|error))*|status(?:\s+code)?)\s*[:=]?\s+(401|403|404|5\d\d)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex HttpStatusPattern();
+
     public static string? ClassifyLogMessage(string raw)
     {
         if (string.IsNullOrWhiteSpace(raw))
             return null;
 
-        if (raw.Contains("401", StringComparison.OrdinalIgnoreCase) ||
+        var code = HttpStatusPattern().Match(raw).Groups[1].Value;
+        if (code == "401" ||
             raw.Contains("Unauthorized", StringComparison.OrdinalIgnoreCase))
             return "鉴权失败 (HTTP 401)";
 
-        if (raw.Contains("403", StringComparison.OrdinalIgnoreCase) ||
+        if (code == "403" ||
             raw.Contains("Forbidden", StringComparison.OrdinalIgnoreCase))
             return "访问被拒绝 (HTTP 403)";
 
-        if (raw.Contains("404", StringComparison.OrdinalIgnoreCase) ||
-            raw.Contains("Not Found", StringComparison.OrdinalIgnoreCase))
+        if (code == "404" || raw.Contains("404 Not Found", StringComparison.OrdinalIgnoreCase))
             return "地址不存在 (HTTP 404)";
 
-        if (raw.Contains("502", StringComparison.OrdinalIgnoreCase) ||
-            raw.Contains("503", StringComparison.OrdinalIgnoreCase) ||
-            raw.Contains("504", StringComparison.OrdinalIgnoreCase) ||
-            raw.Contains("500", StringComparison.OrdinalIgnoreCase))
+        if (code.StartsWith('5'))
             return "源站服务异常 (HTTP 5xx)";
 
         if (raw.Contains("timed out", StringComparison.OrdinalIgnoreCase) ||
             raw.Contains("timeout", StringComparison.OrdinalIgnoreCase))
             return "网络连接超时";
 
-        if (raw.Contains("tls", StringComparison.OrdinalIgnoreCase) ||
-            raw.Contains("ssl", StringComparison.OrdinalIgnoreCase) ||
-            raw.Contains("certificate", StringComparison.OrdinalIgnoreCase))
+        if (IsTlsOrCertificateFailure(raw))
             return "TLS/证书握手失败";
 
         if (raw.Contains("connection refused", StringComparison.OrdinalIgnoreCase) ||
@@ -443,6 +453,24 @@ public sealed class PlaybackHealthTracker
             return "码流解析或解码异常";
 
         return null;
+    }
+
+    internal static bool IsTlsOrCertificateFailure(string raw)
+    {
+        // GnuTLS 即使成功载入备用信任目录，也可能先报系统证书库读取失败。
+        // 只有本次握手或对端证书校验明确失败才归类为 TLS。
+        var lower = raw.ToLowerInvariant();
+        if (lower.Contains("ssl connection could not be established"))
+            return true;
+        if (lower.Contains("handshake") && (lower.Contains("tls") || lower.Contains("ssl")))
+            return lower.Contains("fail") || lower.Contains("error") || lower.Contains("fatal");
+        if (!lower.Contains("certificate") || lower.Contains("certificate authorities"))
+            return false;
+        return lower.Contains("failed") || lower.Contains("failure") || lower.Contains("error") ||
+               lower.Contains("invalid") || lower.Contains("expired") || lower.Contains("revoked") ||
+               lower.Contains("untrusted") || lower.Contains("not trusted") || lower.Contains("unknown ca") ||
+               lower.Contains("bad certificate") || lower.Contains("self-signed") || lower.Contains("mismatch") ||
+               lower.Contains("rejected");
     }
 
     private PlaybackStatusInfo? BuildBufferingStatus(DateTime utcNow, bool isNetworkAvailable)

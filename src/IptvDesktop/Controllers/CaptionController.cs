@@ -31,6 +31,7 @@ public sealed class CaptionController : IDisposable
 
     public SubtitleOptions Options => _options;
     public bool HasSubtitleAssets => SubtitleOptions.HasSubtitleAssets(_options);
+    public bool CanRunPerformanceCheck => !_perfChecking && HasSubtitleAssets;
     public bool IsFeatureAvailable => SubtitleOptions.IsSubtitleFeatureAvailable(_options);
     public event Action<string>? SubtitleCommitted;
     /// <summary>设置已保存，主界面据此同步录像 SRT 停留时长等跨模块设置。</summary>
@@ -47,8 +48,19 @@ public sealed class CaptionController : IDisposable
 
         _anchorTimer.Tick += (_, _) =>
         {
-            if (_coordinator is { IsEnabled: true } coord)
+            if (_coordinator is not { IsEnabled: true } coord)
+                return;
+            try
+            {
                 coord.UpdateVideoBounds(_playerPanel.GetVideoScreenBounds());
+            }
+            catch (Exception ex) when (ex is ArgumentException or System.Runtime.InteropServices.ExternalException)
+            {
+                // 定位异常不能每 150 ms 重入一次全局错误对话框。保留当前字幕位置，视频继续播放。
+                _anchorTimer.Stop();
+                AppLog.Error("[Caption] 字幕窗口自动定位已暂停", ex);
+                _setStatus("字幕位置更新失败，已暂停自动定位。重新开启字幕可重试。", AppStatusSeverity.Warning, false);
+            }
         };
     }
 
@@ -228,7 +240,7 @@ public sealed class CaptionController : IDisposable
         {
             MessageBox.Show(
                 _owner,
-                "尚未配置翻译服务 Endpoint 或模型名称，无法输出中文字幕。\n请右键「字幕」按钮进入「字幕与翻译设置」完成配置。",
+                "尚未配置翻译服务 Endpoint 或模型名称，无法输出中文字幕。\n请点击顶部「翻译设置」完成配置。",
                 "未配置翻译服务",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Warning);
@@ -236,7 +248,7 @@ public sealed class CaptionController : IDisposable
             return false;
         }
 
-        if (!OllamaLauncher.IsLocalOllamaEndpoint(endpoint))
+        if (!TranslationProtocol.IsLocalOllama(_options.Translation))
             return true;
 
         _setStatus("正在检测本地 Ollama 翻译服务…", AppStatusSeverity.Normal, false);
@@ -251,75 +263,106 @@ public sealed class CaptionController : IDisposable
                     "未安装 Ollama 翻译服务",
                     "本机尚未安装 Ollama，无法翻译输出中文字幕",
                     "实时字幕需要 Ollama 进行本地中文翻译（不会影响无字幕纯净看电视）。\n\n" +
-                    "• 装好 Ollama 后重新打开软件或点「性能检查」即可自动解锁字幕按钮\n" +
+                    "• 点击「下载并安装 Ollama」后，程序会继续启动服务并检查翻译模型\n" +
                     "• 对底部「字幕」按钮点右键，可选择翻译日语、韩语、英文或粤语",
                     new[]
                     {
-                        new GuidePromptAction("download", "打开 Ollama 下载页面", IsPrimary: true),
+                        new GuidePromptAction("install", "下载并安装 Ollama", IsPrimary: true),
+                        new GuidePromptAction("download", "只打开下载页面"),
                         new GuidePromptAction("settings", "打开字幕与翻译设置"),
                         new GuidePromptAction("cancel", "暂不开字幕")
                     },
                     cancelId: "cancel");
 
-                if (action == "download")
+                if (action == "install")
+                {
+                    var progress = new Progress<string>(msg =>
+                    {
+                        if (!_owner.IsDisposed)
+                            _setStatus(msg, AppStatusSeverity.Normal, false);
+                    });
+                    if (!await OllamaLauncher.DownloadAndInstallAsync(progress).ConfigureAwait(true))
+                    {
+                        MessageBox.Show(_owner,
+                            "Ollama 安装没有完成。请确认安装程序已退出且没有被安全软件拦截，然后再试。",
+                            "Ollama 安装失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        _setStatus("Ollama 尚未安装完成，已取消开启实时字幕", AppStatusSeverity.Warning, false);
+                        return false;
+                    }
+                    if (!await OllamaLauncher.TryStartAndWaitAsync(endpoint, progress).ConfigureAwait(true))
+                    {
+                        MessageBox.Show(_owner,
+                            "Ollama 已安装，但服务还没有启动成功。请从开始菜单启动 Ollama 后再试。",
+                            "Ollama 未就绪", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        _setStatus("Ollama 未启动，已取消开启实时字幕", AppStatusSeverity.Warning, false);
+                        return false;
+                    }
+                    tags = await OllamaLauncher.GetTagsStatusAsync(endpoint).ConfigureAwait(true);
+                }
+                else if (action == "download")
                 {
                     OllamaLauncher.OpenDownloadPage();
                     _setStatus("已打开 Ollama 下载页面（装好后即可开启字幕，右键「字幕」可选日语/韩语）", AppStatusSeverity.Warning, false);
+                    return false;
                 }
                 else if (action == "settings")
                 {
                     ShowSettingsDialog(null);
+                    return false;
                 }
                 else
                 {
                     _setStatus("未安装 Ollama，已取消开启实时字幕", AppStatusSeverity.Warning, false);
+                    return false;
                 }
-                return false;
             }
 
-            var startChoice = GuidePromptDialog.Show(
-                _owner,
-                "Ollama 未启动",
-                $"检测到本地翻译服务 Ollama（{endpoint}）当前未运行",
-                "点击「自动启动 Ollama」即可继续开启实时字幕；开启后对底部「字幕」按钮点右键可选择翻译日语、韩语、英文或粤语。",
-                new[]
-                {
-                    new GuidePromptAction("start", "自动启动 Ollama", IsPrimary: true),
-                    new GuidePromptAction("settings", "打开字幕设置"),
-                    new GuidePromptAction("cancel", "取消")
-                },
-                cancelId: "cancel");
-
-            if (startChoice == "settings")
+            if (!tags.IsRunning)
             {
-                ShowSettingsDialog(null);
-                return false;
-            }
-            if (startChoice != "start")
-            {
-                _setStatus("已取消开启字幕：Ollama 翻译服务未启动", AppStatusSeverity.Warning, false);
-                return false;
-            }
-
-            var progress = new Progress<string>(msg =>
-            {
-                if (!_owner.IsDisposed)
-                    _setStatus(msg, AppStatusSeverity.Normal, false);
-            });
-            _setStatus("正在启动本地 Ollama 服务，请稍候…", AppStatusSeverity.Normal, false);
-            if (!await OllamaLauncher.TryStartAndWaitAsync(endpoint, progress).ConfigureAwait(true))
-            {
-                MessageBox.Show(
+                var startChoice = GuidePromptDialog.Show(
                     _owner,
-                    "未能检测到 Ollama 服务启动就绪，已取消开启实时字幕。\n请确认已安装 Ollama 或手动启动后再试。",
-                    "Ollama 未就绪",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Warning);
-                _setStatus("Ollama 未启动，已取消开启实时字幕", AppStatusSeverity.Warning, false);
-                return false;
-            }
+                    "Ollama 未启动",
+                    $"检测到本地翻译服务 Ollama（{endpoint}）当前未运行",
+                    "点击「自动启动 Ollama」即可继续开启实时字幕；开启后对底部「字幕」按钮点右键可选择翻译日语、韩语、英文或粤语。",
+                    new[]
+                    {
+                        new GuidePromptAction("start", "自动启动 Ollama", IsPrimary: true),
+                        new GuidePromptAction("settings", "打开字幕设置"),
+                        new GuidePromptAction("cancel", "取消")
+                    },
+                    cancelId: "cancel");
 
-            tags = await OllamaLauncher.GetTagsStatusAsync(endpoint).ConfigureAwait(true);
+                if (startChoice == "settings")
+                {
+                    ShowSettingsDialog(null);
+                    return false;
+                }
+                if (startChoice != "start")
+                {
+                    _setStatus("已取消开启字幕：Ollama 翻译服务未启动", AppStatusSeverity.Warning, false);
+                    return false;
+                }
+
+                var progress = new Progress<string>(msg =>
+                {
+                    if (!_owner.IsDisposed)
+                        _setStatus(msg, AppStatusSeverity.Normal, false);
+                });
+                _setStatus("正在启动本地 Ollama 服务，请稍候…", AppStatusSeverity.Normal, false);
+                if (!await OllamaLauncher.TryStartAndWaitAsync(endpoint, progress).ConfigureAwait(true))
+                {
+                    MessageBox.Show(
+                        _owner,
+                        "未能检测到 Ollama 服务启动就绪，已取消开启实时字幕。\n请确认已安装 Ollama 或手动启动后再试。",
+                        "Ollama 未就绪",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                    _setStatus("Ollama 未启动，已取消开启实时字幕", AppStatusSeverity.Warning, false);
+                    return false;
+                }
+
+                tags = await OllamaLauncher.GetTagsStatusAsync(endpoint).ConfigureAwait(true);
+            }
         }
 
         if (tags.IsRunning && !OllamaLauncher.HasConfiguredModel(tags.Models, model))
@@ -341,14 +384,32 @@ public sealed class CaptionController : IDisposable
                 _owner,
                 "缺少翻译模型",
                 $"Ollama 已运行，但未找到配置的翻译模型「{model}」",
-                $"{existingDesc}\n\n你可以点击下方按钮在终端一键执行 `ollama pull {model}` 下载默认翻译模型，或直接选用已安装模型。",
+                $"{existingDesc}\n\n你可以点击下方按钮由程序直接执行 `ollama pull {model}` 下载默认翻译模型，或直接选用已安装模型。",
                 actions,
                 cancelId: "cancel");
 
             if (modelChoice == "pull")
             {
-                OllamaLauncher.LaunchModelPullInTerminal(model);
-                _setStatus($"已启动终端拉取模型：ollama pull {model}（下载完成后重开字幕即可）", AppStatusSeverity.Warning, false);
+                var progress = new Progress<string>(msg =>
+                {
+                    if (!_owner.IsDisposed)
+                        _setStatus(msg, AppStatusSeverity.Normal, false);
+                });
+                if (await OllamaLauncher.PullModelAsync(model, progress).ConfigureAwait(true))
+                {
+                    tags = await OllamaLauncher.GetTagsStatusAsync(endpoint).ConfigureAwait(true);
+                    if (tags.IsRunning && OllamaLauncher.HasConfiguredModel(tags.Models, model))
+                    {
+                        _setStatus($"模型 {model} 已下载完成，正在开启实时字幕…", AppStatusSeverity.Normal, false);
+                        return true;
+                    }
+                }
+
+                // 找不到命令行或下载被中断时仍保留原来的终端兜底方式。
+                if (OllamaLauncher.LaunchModelPullInTerminal(model))
+                    _setStatus($"已启动终端拉取模型：ollama pull {model}（下载完成后再点字幕）", AppStatusSeverity.Warning, false);
+                else
+                    _setStatus($"模型 {model} 下载失败，请检查 Ollama 和网络后再试", AppStatusSeverity.Warning, false);
                 return false;
             }
             if (modelChoice == "use-existing" && tags.Models.Count > 0)
@@ -590,7 +651,7 @@ public sealed class CaptionController : IDisposable
             return;
 
         var endpoint = _options.Translation.Endpoint;
-        if (!OllamaLauncher.IsLocalOllamaEndpoint(endpoint) || !OllamaLauncher.IsInstalled)
+        if (!TranslationProtocol.IsLocalOllama(_options.Translation) || !OllamaLauncher.IsInstalled)
             return;
 
         _options.Speech.Enabled = true;
@@ -656,7 +717,7 @@ public sealed class CaptionController : IDisposable
 
             PerformanceCheckService.ApplyRecommendation(_options, report);
 
-            bool isLocalOllama = OllamaLauncher.IsLocalOllamaEndpoint(_options.Translation.Endpoint);
+            bool isLocalOllama = TranslationProtocol.IsLocalOllama(_options.Translation);
             bool translationReady = report.TranslationMs is not null ||
                                     (!string.IsNullOrWhiteSpace(_options.Translation.Endpoint) &&
                                      !string.IsNullOrWhiteSpace(_options.Translation.Model) &&
@@ -745,7 +806,7 @@ public sealed class CaptionController : IDisposable
 
                 MessageBox.Show(
                     _owner,
-                    "未能启动 Ollama（可能尚未安装或模型未就绪）。\n已自动为您切换为无字幕纯净播放模式，保证流畅看直播不崩溃。\n\n后续装好并启动 Ollama 后，点顶部「性能检查」即可恢复字幕功能。",
+                    "未能启动 Ollama（可能尚未安装或模型未就绪）。\n已自动为您切换为无字幕纯净播放模式，保证流畅看直播不崩溃。\n\n后续装好并启动 Ollama 后，点顶部「其它」中的「性能检查」即可恢复字幕功能。",
                     "已降级为无字幕模式",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Information);
@@ -846,7 +907,7 @@ public sealed class CaptionController : IDisposable
             _setStatus($"已应用并保存：{report.RecommendedTitle}（右键「字幕」可选日语/韩语/粤语）", AppStatusSeverity.Playing, false);
             _playerPanel.ShowOsd($"已切换：{report.RecommendedTitle}", 3200);
 
-            if (report.TranslationMs is null && OllamaLauncher.IsLocalOllamaEndpoint(_options.Translation.Endpoint))
+            if (report.TranslationMs is null && TranslationProtocol.IsLocalOllama(_options.Translation))
             {
                 if (!OllamaLauncher.IsInstalled)
                 {
@@ -969,8 +1030,19 @@ public sealed class CaptionController : IDisposable
         if (dialog.ShowDialog(_owner) != DialogResult.OK)
             return;
 
+        var previous = _options.Translation;
         dialog.ApplyTo(_options);
+        var current = _options.Translation;
+        if (current.Protocol != previous.Protocol || current.Endpoint != previous.Endpoint ||
+            current.ApiKey != previous.ApiKey || current.Model != previous.Model)
+        {
+            _coordinator?.OnChannelSwitching();
+            if (HasSubtitleAssets && !string.IsNullOrWhiteSpace(current.Model) &&
+                !string.IsNullOrWhiteSpace(current.Endpoint))
+                _options.Speech.Enabled = true;
+        }
         SubtitleOptionsStore.Save(_options);
+        _playerPanel.SetCaptionButtonVisible(IsFeatureAvailable);
         OptionsSaved?.Invoke(_options);
         _windowVisible = dialog.ShowSubtitleWindow;
 

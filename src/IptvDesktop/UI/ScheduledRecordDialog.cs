@@ -188,7 +188,7 @@ public sealed class ScheduledRecordDialog : Form
 
         if (_checkOverlap?.Invoke(candidate) is { } conflict)
         {
-            var conflictEnd = conflict.StartAtLocal.AddMinutes(conflict.DurationMinutes);
+            var conflictEnd = conflict.PlannedEndUtc.LocalDateTime;
             MessageBox.Show(
                 this,
                 $"该时段与已有定时任务重叠：\n{conflict.Channel.Name}（{conflict.StartAtLocal:MM-dd HH:mm:ss} ~ {conflictEnd:HH:mm:ss}，共 {conflict.DurationMinutes} 分钟）。\n\n请调整开始时间或录制时长后再保存。",

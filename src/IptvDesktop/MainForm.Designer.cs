@@ -10,7 +10,6 @@ public partial class MainForm
     private Panel _header = null!;
     private ActionButton _btnRefresh = null!;
     private ActionButton _btnCheck = null!;
-    private ActionButton _btnCheckList = null!;
     private ActionButton _btnStop = null!;
     private ActionButton _btnSummary = null!;
     private ActionButton _btnTheme = null!;
@@ -18,9 +17,8 @@ public partial class MainForm
     private ActionButton _btnFavorites = null!;
     private ActionButton _btnRecent = null!;
     private ActionButton _btnImport = null!;
-    private ActionButton _btnExport = null!;
-    private ActionButton _btnPerfCheck = null!;
-    private ActionButton _btnUpdate = null!;
+    private ActionButton _btnOther = null!;
+    private ActionButton _btnTranslationSettings = null!;
     private Label _channelCountBadge = null!;
     private Label _statusLabel = null!;
     private PillProgressBar _progress = null!;
@@ -121,8 +119,7 @@ public partial class MainForm
         };
 
         _btnRefresh = new ActionButton("更新片源", VectorIconKind.Refresh, Theme.PrimarySoft, Theme.Primary, Theme.SelectionBg, Theme.PrimarySoft) { Visible = false };
-        _btnCheck = new ActionButton("测活全部", VectorIconKind.Check, Theme.Online, Theme.OnAccentText, Theme.OnlineHover, Theme.Online);
-        _btnCheckList = new ActionButton("测活列表", VectorIconKind.Check, Theme.PrimarySoft, Theme.Primary, Theme.SelectionBg, Theme.PrimarySoft);
+        _btnCheck = new ActionButton("测活", VectorIconKind.Check, Theme.Online, Theme.OnAccentText, Theme.OnlineHover, Theme.Online);
         _btnStop = new ActionButton("停止", VectorIconKind.Stop, Theme.ErrorBg, Theme.ErrorText, Theme.ErrorHover, Theme.ErrorBg) { Enabled = false };
         _btnSummary = new ActionButton("分类统计", VectorIconKind.Summary, Theme.SurfaceMuted, Theme.TextSecondary, Theme.SurfaceHover, Theme.Border) { Visible = false };
         _btnTheme = new ActionButton("皮肤", VectorIconKind.Palette, Theme.PrimarySoft, Theme.Primary, Theme.SelectionBg, Theme.PrimarySoft) { Visible = false };
@@ -130,9 +127,8 @@ public partial class MainForm
         _btnFavorites = new ActionButton("收藏", VectorIconKind.Star, Theme.SurfaceMuted, Theme.WarningText, Theme.SurfaceHover, Theme.Border);
         _btnRecent = new ActionButton("最近", VectorIconKind.Tv, Theme.SurfaceMuted, Theme.TextSecondary, Theme.SurfaceHover, Theme.Border);
         _btnImport = new ActionButton("片源管理", VectorIconKind.Refresh, Theme.SurfaceMuted, Theme.TextSecondary, Theme.SurfaceHover, Theme.Border);
-        _btnExport = new ActionButton("导出", VectorIconKind.Export, Theme.SurfaceMuted, Theme.TextSecondary, Theme.SurfaceHover, Theme.Border);
-        _btnPerfCheck = new ActionButton("性能检查", VectorIconKind.Gauge, Theme.PrimarySoft, Theme.Primary, Theme.SelectionBg, Theme.PrimarySoft) { Visible = false };
-        _btnUpdate = new ActionButton("检查更新", VectorIconKind.Refresh, Theme.SurfaceMuted, Theme.TextSecondary, Theme.SurfaceHover, Theme.Border);
+        _btnOther = new ActionButton("其它", VectorIconKind.Gauge, Theme.SurfaceMuted, Theme.TextSecondary, Theme.SurfaceHover, Theme.Border);
+        _btnTranslationSettings = new ActionButton("翻译设置", VectorIconKind.Subtitles, Theme.PrimarySoft, Theme.Primary, Theme.SelectionBg, Theme.PrimarySoft);
 
         _numericConcurrency = new NumericUpDown
         {
@@ -155,7 +151,6 @@ public partial class MainForm
 
         actionsFlow.Controls.Add(_btnRefresh);
         actionsFlow.Controls.Add(_btnCheck);
-        actionsFlow.Controls.Add(_btnCheckList);
         actionsFlow.Controls.Add(_btnStop);
         actionsFlow.Controls.Add(_btnSummary);
         actionsFlow.Controls.Add(_btnTheme);
@@ -163,9 +158,8 @@ public partial class MainForm
         actionsFlow.Controls.Add(_btnFavorites);
         actionsFlow.Controls.Add(_btnRecent);
         actionsFlow.Controls.Add(_btnImport);
-        actionsFlow.Controls.Add(_btnExport);
-        actionsFlow.Controls.Add(_btnPerfCheck);
-        actionsFlow.Controls.Add(_btnUpdate);
+        actionsFlow.Controls.Add(_btnTranslationSettings);
+        actionsFlow.Controls.Add(_btnOther);
         // 并发/超时对普通用户过于技术化，固定用默认值（16 路 / 6 秒），控件保留供代码读取默认值。
 
         // Status & progress area (right-aligned)
@@ -202,6 +196,49 @@ public partial class MainForm
         headerLayout.Controls.Add(actionsFlow, 1, 0);
         headerLayout.Controls.Add(statusArea, 2, 0);
         _header.Controls.Add(headerLayout);
+
+        // 窗口较窄时将操作按钮移至第二行，保留状态和进度的显示空间。
+        headerLayout.RowCount = 2;
+        headerLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
+        headerLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        bool reflowing = false;
+        void ReflowHeader(object sender, EventArgs args)
+        {
+            if (reflowing || !headerLayout.Visible || headerLayout.ClientSize.Width <= 0) return;
+            reflowing = true;
+            headerLayout.SuspendLayout();
+            try
+            {
+                var width = headerLayout.ClientSize.Width;
+                var buttons = actionsFlow.Controls.Cast<Control>().Where(c => c.Visible).ToArray();
+                var desired = buttons.Sum(c => c.Width + c.Margin.Horizontal);
+                var compact = brandFlow.PreferredSize.Width + brandFlow.Margin.Horizontal +
+                    desired + actionsFlow.Margin.Horizontal + LogicalToDeviceUnits(168) > width;
+                if (compact != (headerLayout.GetRow(actionsFlow) == 1))
+                {
+                    headerLayout.SetCellPosition(actionsFlow, compact ? new(0, 1) : new(1, 0));
+                    headerLayout.SetColumnSpan(actionsFlow, compact ? 3 : 1);
+                    headerLayout.SetCellPosition(statusArea, compact ? new(1, 0) : new(2, 0));
+                    headerLayout.SetColumnSpan(statusArea, compact ? 2 : 1);
+                }
+                actionsFlow.WrapContents = compact;
+                actionsFlow.MaximumSize = compact ? new Size(Math.Max(1, width - actionsFlow.Margin.Horizontal), 0) : Size.Empty;
+                var rowHeight = Math.Max(brandFlow.PreferredSize.Height + brandFlow.Margin.Vertical, LogicalToDeviceUnits(38));
+                var actionsHeight = actionsFlow.PreferredSize.Height + actionsFlow.Margin.Vertical;
+                var topHeight = compact ? rowHeight : Math.Max(rowHeight, actionsHeight);
+                headerLayout.RowStyles[0].Height = topHeight;
+                _header.Height = _header.Padding.Vertical + topHeight + (compact ? actionsHeight : 0);
+            }
+            finally
+            {
+                headerLayout.ResumeLayout(true);
+                reflowing = false;
+            }
+        }
+        headerLayout.SizeChanged += ReflowHeader;
+        headerLayout.VisibleChanged += ReflowHeader;
+        brandFlow.SizeChanged += ReflowHeader;
+        _btnOther.SizeChanged += ReflowHeader;
 
         // Split layout
         _outer = new SplitContainer

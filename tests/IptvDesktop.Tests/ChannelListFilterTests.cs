@@ -33,7 +33,7 @@ public class ChannelListFilterTests
     };
 
     private static Dictionary<string, CheckResult> Results(params (Channel c, CheckResult r)[] pairs) =>
-        pairs.ToDictionary(p => p.c.Key, p => p.r, StringComparer.OrdinalIgnoreCase);
+        pairs.ToDictionary(p => p.c.LineKey, p => p.r, StringComparer.OrdinalIgnoreCase);
 
     [Fact]
     public void FilterAndSort_NoCriteria_ReturnsAllInCountryRankOrder()
@@ -262,6 +262,52 @@ public class ChannelListFilterTests
             new Dictionary<string, CheckResult>(),
             criteria, null, true, CancellationToken.None);
         Assert.Equal(new[] { "cctv", "mx", "nhk" }, all.Select(c => c.Id).OrderBy(x => x));
+    }
+
+    [Fact]
+    public void FilterAndSort_UnindexedChannelMatchesUrlAndOriginalCategory()
+    {
+        var channel = Channel("News", "station", categories: ["Sports"]);
+        foreach (var query in new[] { "example.com/station", "Sports" })
+        {
+            var list = ChannelListFilter.FilterAndSort([channel], Results(), new FilterCriteria { Query = query },
+                null, true, CancellationToken.None);
+            Assert.Same(channel, Assert.Single(list));
+        }
+    }
+
+    [Fact]
+    public void FilterAndSort_DescendingLatencyKeepsUnmeasuredEntriesLast()
+    {
+        var fast = Channel("Fast", "fast");
+        var slow = Channel("Slow", "slow");
+        var unknown = Channel("Unknown", "unknown");
+        var sorted = ChannelListFilter.FilterAndSort([fast, unknown, slow],
+            Results((fast, Online(10)), (slow, Online(100))), new FilterCriteria(), "Latency", false, CancellationToken.None);
+        Assert.Equal(new[] { slow, fast, unknown }, sorted);
+    }
+
+    [Fact]
+    public void FilterAndSort_EvaluatesStabilityOncePerChannel()
+    {
+        var channels = Enumerable.Range(0, 100)
+            .Select(i => Channel($"Channel {i}", i.ToString())).ToArray();
+        var lookups = 0;
+        var sorted = ChannelListFilter.FilterAndSort(channels, Results(), new FilterCriteria(),
+            null, true, CancellationToken.None, _ => { lookups++; return 0; });
+        Assert.Equal(channels.Length, sorted.Count);
+        Assert.Equal(channels.Length, lookups);
+    }
+
+    [Fact]
+    public void FilterAndSort_FavoritesUsePlaybackStabilityForDefaultRanking()
+    {
+        var flaky = Channel("A", "flaky");
+        var stable = Channel("B", "stable");
+        var sorted = ChannelListFilter.FilterAndSort([flaky, stable],
+            Results((flaky, Online(50)), (stable, Online(100))), new FilterCriteria { IgnoreAllFilters = true },
+            null, true, CancellationToken.None, url => url == flaky.Url ? 3 : 0);
+        Assert.Equal(new[] { stable, flaky }, sorted);
     }
 
     [Fact]

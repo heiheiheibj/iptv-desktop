@@ -51,7 +51,7 @@ public static class CacheStore
         try
         {
             Directory.CreateDirectory(path);
-            var probe = Path.Combine(path, ".write-test");
+            var probe = Path.Combine(path, $".write-test-{Guid.NewGuid():N}");
             File.WriteAllText(probe, string.Empty);
             File.Delete(probe);
             return true;
@@ -71,7 +71,7 @@ public static class CacheStore
             var path = PathFor(fileName);
             if (!File.Exists(path))
                 return null;
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536);
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 65536);
             return JsonSerializer.Deserialize<T>(stream, ReadOptions);
         }
         catch (Exception ex)
@@ -81,34 +81,58 @@ public static class CacheStore
         }
     }
 
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, object> WriteLocks =
-        new(StringComparer.OrdinalIgnoreCase);
+    // 只在写入期间持有路径锁，避免把每个台标的路径永久留在字典里。
+    private sealed class FileGate { public int Users; }
+    private static readonly Dictionary<string, FileGate> WriteLocks = new(StringComparer.OrdinalIgnoreCase);
 
     public static void WriteJson<T>(string fileName, T value) => TryWriteJson(fileName, value);
 
-    public static bool TryWriteJson<T>(string fileName, T value)
+    public static bool TryWriteJson<T>(string fileName, T value) =>
+        TryWriteAtomic(PathFor(fileName), stream => JsonSerializer.Serialize(stream, value, WriteOptions));
+
+    internal static bool TryWriteAtomic(string path, Action<Stream> write, bool overwrite = true)
     {
-        var path = PathFor(fileName);
-        var gate = WriteLocks.GetOrAdd(fileName, _ => new object());
-        lock (gate)
+        try { path = Path.GetFullPath(path); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException)
         {
-            // 唯一临时文件名 + 按文件串行写，避免并发写互相覆盖或占用 .tmp。
-            var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            try
+            AppLog.Warn($"[CacheStore] 无效缓存路径：{ex.Message}");
+            return false;
+        }
+        FileGate gate;
+        lock (WriteLocks)
+        {
+            if (!WriteLocks.TryGetValue(path, out gate!))
+                WriteLocks.Add(path, gate = new FileGate());
+            gate.Users++;
+        }
+
+        try
+        {
+            lock (gate)
             {
-                using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536))
+                if (!overwrite && File.Exists(path))
+                    return false;
+                var tmp = $"{path}.{Guid.NewGuid():N}.tmp";
+                try
                 {
-                    JsonSerializer.Serialize(stream, value, WriteOptions);
+                    using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536))
+                        write(stream);
+                    File.Move(tmp, path, overwrite);
+                    return true;
                 }
-                File.Move(tmp, path, overwrite: true);
-                return true;
+                catch (Exception ex)
+                {
+                    AppLog.Warn($"[CacheStore] 写入缓存失败 ({Path.GetFileName(path)}): {ex.Message}");
+                    try { File.Delete(tmp); } catch { }
+                    return false;
+                }
             }
-            catch (Exception ex)
-            {
-                AppLog.Warn($"[CacheStore] 写入 JSON 失败 ({fileName}): {ex.Message}");
-                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
-                return false;
-            }
+        }
+        finally
+        {
+            lock (WriteLocks)
+                if (--gate.Users == 0)
+                    WriteLocks.Remove(path);
         }
     }
 
@@ -117,7 +141,11 @@ public static class CacheStore
         try
         {
             var path = PathFor(fileName);
-            return File.Exists(path) ? File.ReadAllText(path) : null;
+            if (!File.Exists(path))
+                return null;
+            using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            using var reader = new StreamReader(stream);
+            return reader.ReadToEnd();
         }
         catch (Exception ex)
         {
@@ -126,19 +154,10 @@ public static class CacheStore
         }
     }
 
-    public static void WriteText(string fileName, string content)
-    {
-        var path = PathFor(fileName);
-        var tmp = path + ".tmp";
-        try
+    public static void WriteText(string fileName, string content) =>
+        TryWriteAtomic(PathFor(fileName), stream =>
         {
-            File.WriteAllText(tmp, content);
-            File.Move(tmp, path, overwrite: true);
-        }
-        catch (Exception ex)
-        {
-            AppLog.Warn($"[CacheStore] 写入文本失败 ({fileName}): {ex.Message}");
-            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
-        }
-    }
+            using var writer = new StreamWriter(stream, leaveOpen: true);
+            writer.Write(content);
+        });
 }

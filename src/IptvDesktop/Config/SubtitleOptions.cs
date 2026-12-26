@@ -4,7 +4,7 @@ namespace IptvDesktop.Config;
 
 public sealed class SubtitleOptions
 {
-    public const int CurrentSchemaVersion = 2;
+    public const int CurrentSchemaVersion = 3;
 
     /// <summary>配置架构版本号：缺省为 0（旧版缓存），加载迁移并 Normalize 后升级为 CurrentSchemaVersion。</summary>
     public int SchemaVersion { get; set; }
@@ -190,6 +190,8 @@ public sealed class SubtitleOptions
 
     public sealed class TranslationOptions
     {
+        // 老配置只保存了地址。仅将本地 11434 端口自动识别为 Ollama。
+        public string Protocol { get; set; } = string.Empty;
         public string Endpoint { get; set; } = string.Empty;
         public string ApiKey { get; set; } = string.Empty;
         public string Model { get; set; } = string.Empty;
@@ -256,11 +258,19 @@ public sealed class SubtitleOptions
         Video.Deinterlace = NormalizeDeinterlace(Video.Deinterlace);
         Video.MaxAdaptiveResolution = NormalizeMaxAdaptiveResolution(Video.MaxAdaptiveResolution);
 
+        Translation.Protocol = TranslationProtocol.Resolve(Translation);
         Translation.TimeoutSeconds = Math.Clamp(Translation.TimeoutSeconds, 2, 60);
         Translation.Temperature = Math.Clamp(Translation.Temperature, 0, 1);
         Translation.MaxTokens = Math.Clamp(Translation.MaxTokens, 32, 1024);
         if (string.IsNullOrWhiteSpace(Translation.TargetLanguage))
             Translation.TargetLanguage = "简体中文";
+        if (Translation.Protocol == TranslationProtocol.Ollama)
+        {
+            if (string.IsNullOrWhiteSpace(Translation.Endpoint))
+                Translation.Endpoint = TranslationProtocol.DefaultEndpoint(TranslationProtocol.Ollama);
+            if (string.IsNullOrWhiteSpace(Translation.Model))
+                Translation.Model = TranslationProtocol.DefaultOllamaModel;
+        }
 
         if (string.IsNullOrWhiteSpace(Subtitle.FontFamily))
             Subtitle.FontFamily = "Microsoft YaHei";
@@ -327,6 +337,7 @@ public static class SubtitleOptionsStore
             var cached = CacheStore.ReadJson<SubtitleOptions>(cacheFileName);
             if (cached is not null)
             {
+                cached.Translation ??= new();
                 var storedKey = cached.Translation.ApiKey;
                 bool hadPlaintextKey = !string.IsNullOrWhiteSpace(storedKey) && !SecretProtector.IsProtected(storedKey);
                 cached.Translation.ApiKey = SecretProtector.Unprotect(storedKey);

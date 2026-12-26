@@ -58,7 +58,8 @@ public static partial class M3uParser
                 pendingHeaders.Clear();
                 if (pending.TryGetValue("http-user-agent", out var ua))
                     pendingHeaders["User-Agent"] = ua;
-                if (pending.TryGetValue("http-referrer", out var referer))
+                if (pending.TryGetValue("http-referrer", out var referer) ||
+                    pending.TryGetValue("http-referer", out referer))
                     pendingHeaders["Referer"] = referer;
                 continue;
             }
@@ -73,7 +74,8 @@ public static partial class M3uParser
                     var value = option[(eq + 1)..].Trim();
                     if (key.Equals("http-user-agent", StringComparison.OrdinalIgnoreCase))
                         pendingHeaders["User-Agent"] = value;
-                    else if (key.Equals("http-referrer", StringComparison.OrdinalIgnoreCase))
+                    else if (key.Equals("http-referrer", StringComparison.OrdinalIgnoreCase) ||
+                             key.Equals("http-referer", StringComparison.OrdinalIgnoreCase))
                         pendingHeaders["Referer"] = value;
                 }
                 continue;
@@ -138,7 +140,7 @@ public static partial class M3uParser
         var match = AttributeRegex().Match(text);
         while (match.Success)
         {
-            result[match.Groups[1].Value] = match.Groups[2].Value;
+            result[match.Groups[1].Value] = match.Groups[2].Value.Replace("&quot;", "\"");
             match = match.NextMatch();
         }
         return result;

@@ -102,6 +102,25 @@ public class SubtitleCoordinatorTests
     }
 
     [Fact]
+    public void SubtitleForm_SavingSettingsWithSameFont_KeepsAnchorTimerAndRenderingUsable()
+    {
+        var options = new SubtitleOptions.SubtitleDisplayOptions { FontSize = 24 };
+        using var form = new SubtitleForm(options);
+        var label = GetPrivateField<Label>(form, "_label");
+        foreach (var width in new[] { 1280, 720, 720, 1920, 1280 })
+        {
+            var bounds = new System.Drawing.Rectangle(0, 0, width, 720);
+            form.UpdateAnchorBounds(bounds);
+            options.ShowBilingual = !options.ShowBilingual;
+            form.ApplyOptions(options);
+            form.UpdateAnchorBounds(bounds);
+            form.UpdateAnchorBounds(bounds);
+            Assert.True(label.Font.GetHeight() > 0);
+            Assert.Equal(SubtitleForm.ComputeEffectiveFontSize(options.FontSize, width), label.Font.Size);
+        }
+    }
+
+    [Fact]
     public void SubtitleForm_ScalesFontDownInWindowedMode_AndUsesFullSizeInFullscreen()
     {
         Assert.Equal(24, SubtitleForm.ComputeEffectiveFontSize(24, 1280));
@@ -150,14 +169,11 @@ public class SubtitleCoordinatorTests
         Assert.Contains("英文", IptvDesktop.Translation.HttpTranslator.BuildSystemPrompt("en"));
     }
 
-    [Fact]
+    [IntegrationFact("ggml-small.bin")]
+    [Trait("Category", "Integration")]
     public async Task WhisperService_LoadsSmallMultilingualModel_WhenLanguageIsJapanese()
     {
-        var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
-        var smallPath = Path.Combine(repoRoot, "Models", "ggml-small.bin");
-        if (!File.Exists(smallPath))
-            return;
-
+        var smallPath = Path.Combine(IntegrationFactAttribute.Root, "Models", "ggml-small.bin");
         var speech = new SubtitleOptions.SpeechOptions
         {
             Language = "ja",

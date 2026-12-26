@@ -148,29 +148,30 @@ public class HttpTranslatorTests
         using var worker = new TranslationWorker(fake, () => 1);
         var surfaced = new List<string>();
         worker.TranslationError += surfaced.Add;
+        // 后订阅，确保工作线程已完成本次错误节流判断。成功则等到译文实际发布。
+        using var processed = new SemaphoreSlim(0);
+        fake.TranslationFailed += _ => processed.Release();
+        worker.SubtitleTranslated += _ => processed.Release();
         worker.Start();
 
-        fake.ErrorToEmit = "无法连接翻译服务";
-        worker.Enqueue("one", 1);
-        await Task.Delay(80);
-        worker.Enqueue("two", 1);
-        await Task.Delay(80);
+        async Task SendAsync(string input, string? error)
+        {
+            fake.ErrorToEmit = error;
+            worker.Enqueue(input, 1);
+            Assert.True(await processed.WaitAsync(TimeSpan.FromSeconds(5)), $"未处理 {input}");
+        }
+
+        await SendAsync("one", "无法连接翻译服务");
+        await SendAsync("two", "无法连接翻译服务");
         Assert.Single(surfaced);
 
-        fake.ErrorToEmit = "翻译请求超时";
-        worker.Enqueue("three", 1);
-        await Task.Delay(80);
+        await SendAsync("three", "翻译请求超时");
         Assert.Equal(2, surfaced.Count);
-
-        fake.ErrorToEmit = null;
-        worker.Enqueue("four", 1);
-        await Task.Delay(80);
+        await SendAsync("four", null);
 
         // After a successful translation, previous error can surface again immediately
-        fake.ErrorToEmit = "翻译请求超时";
-        worker.Enqueue("five", 1);
-        await Task.Delay(80);
-        Assert.Equal(3, surfaced.Count);
+        await SendAsync("five", "翻译请求超时");
+        Assert.Equal(new[] { "无法连接翻译服务", "翻译请求超时", "翻译请求超时" }, surfaced);
     }
 
     private sealed class ErrorRaisingTranslator : ITranslator

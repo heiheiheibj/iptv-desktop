@@ -8,10 +8,11 @@ namespace IptvDesktop.UI;
 public sealed class SummaryDialog : Form
 {
     /// <summary>统计卡片点击回调：维度（country/category/language）+ 值；为 null 表示不启用导航。</summary>
-    public Action<string, string>? OnNavigate { get; init; }
+    private readonly Action<string, string>? _onNavigate;
 
-    public SummaryDialog(Catalog? catalog, string fullText)
+    public SummaryDialog(Catalog? catalog, string fullText, Action<string, string>? onNavigate = null)
     {
+        _onNavigate = onNavigate;
         Text = "频道分类统计";
         Icon = AppAssets.AppIcon;
         StartPosition = FormStartPosition.CenterParent;
@@ -46,11 +47,11 @@ public sealed class SummaryDialog : Form
         var summary = catalog?.Summary;
         cards.Controls.Add(StatCard("频道总数", (catalog?.Channels.Count ?? summary?.Total ?? 0).ToString("N0"), Theme.Primary), 0, 0);
         cards.Controls.Add(StatCard("国家 / 地区", (summary?.ByCountry.Count ?? 0).ToString("N0"), Theme.Accent,
-            OnNavigate is null ? null : () => NavigateTop(summary?.ByCountry, "country")), 1, 0);
+            onNavigate is null ? null : () => NavigateTop(summary?.ByCountry, "country")), 1, 0);
         cards.Controls.Add(StatCard("频道分类", (summary?.ByCategory.Count ?? 0).ToString("N0"), Theme.Online,
-            OnNavigate is null ? null : () => NavigateTop(summary?.ByCategory, "category")), 2, 0);
+            onNavigate is null ? null : () => NavigateTop(summary?.ByCategory, "category")), 2, 0);
         cards.Controls.Add(StatCard("语言种类", (summary?.ByLanguage.Count ?? 0).ToString("N0"), Theme.Warning,
-            OnNavigate is null ? null : () => NavigateTop(summary?.ByLanguage, "language")), 3, 0);
+            onNavigate is null ? null : () => NavigateTop(summary?.ByLanguage, "language")), 3, 0);
 
         var boxHost = new Panel
         {
@@ -124,10 +125,10 @@ public sealed class SummaryDialog : Form
 
     private void NavigateTop(Dictionary<string, int>? values, string dimension)
     {
-        if (values is null || values.Count == 0 || OnNavigate is null)
+        if (values is null || values.Count == 0 || _onNavigate is null)
             return;
         var top = values.OrderByDescending(p => p.Value).First().Key;
-        OnNavigate(dimension, top);
+        _onNavigate(dimension, top);
         Close();
     }
 

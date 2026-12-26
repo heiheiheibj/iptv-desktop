@@ -16,13 +16,11 @@ public class VlcAudioOutputTests
 
     public VlcAudioOutputTests(ITestOutputHelper output) => _output = output;
 
-    [Fact]
+    [IntegrationFact(audio: true)]
+    [Trait("Category", "Integration")]
     public void LibVlcAudioCallback_DeliversPcmToVlcAudioOutput_AndRespectsCaptureToggle()
     {
-        var vlcDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "vendor", "vlc"));
-        if (!File.Exists(Path.Combine(vlcDir, "libvlc.dll")))
-            return;
-
+        var vlcDir = IntegrationFactAttribute.Vlc;
         var pluginDir = Path.Combine(vlcDir, "plugins");
         if (Directory.Exists(pluginDir))
             Environment.SetEnvironmentVariable("VLC_PLUGIN_PATH", pluginDir);
@@ -49,10 +47,7 @@ public class VlcAudioOutputTests
             using var player = new MediaPlayer(libVlc);
             using var audioOutput = new VlcAudioOutput(options);
 
-            bool attached = audioOutput.TryAttach(player);
-            if (!attached)
-                return;
-
+            Assert.True(audioOutput.TryAttach(player), "VLC 音频捕获初始化失败");
             audioOutput.SetVolumeState(0, muted: true);
             audioOutput.CaptureEnabled = true;
 

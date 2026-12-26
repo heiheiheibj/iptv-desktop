@@ -20,6 +20,7 @@ public sealed class CheckController
     private Task? _activeScanTask;
     private Task? _activeTimeShiftTask;
     private int _timeShiftGeneration;
+    private volatile HashSet<string>? _reloadedLines;
 
     public ConcurrentDictionary<string, CheckResult> Results { get; private set; } = new(StringComparer.OrdinalIgnoreCase);
     public bool IsScanning { get; private set; }
@@ -45,18 +46,63 @@ public sealed class CheckController
 
     public bool HasAnyOnlineResult() => Results.Values.Any(r => r.IsOnline);
 
+    internal bool AreAllFresh(IReadOnlyList<Channel> channels) =>
+        channels.Count > 0 && channels.All(c => TryGetResult(c)?.IsFresh(ChannelChecker.FreshTtl) == true);
+
     public CheckResult? TryGetResult(Channel channel) =>
-        Results.TryGetValue(channel.Key, out var result) ? result : null;
+        TryGetResult(channel, out var result) ? result : null;
+
+    private bool TryGetResult(Channel channel, out CheckResult? result) =>
+        Results.TryGetValue(channel.LineKey, out result);
+
+    /// <summary>仅用完整目录迁移唯一匹配的旧键。多线路无法推断归属，留待重新测活。</summary>
+    public int MigrateToCatalog(IEnumerable<Channel> channels)
+    {
+        var legacy = Results.Keys.Where(k => !Channel.IsLineKey(k)).ToArray();
+        if (legacy.Length == 0)
+            return 0;
+
+        var lines = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var channel in channels)
+        {
+            var line = channel.LineKey;
+            foreach (var key in channel.LegacyKeys)
+            {
+                if (lines.TryGetValue(key, out var existing) && existing != line)
+                    lines[key] = null;
+                else
+                    lines[key] = line;
+            }
+        }
+        if (lines.Count == 0)
+            return 0;
+
+        var migrated = 0;
+        foreach (var key in legacy)
+        {
+            if (Results.TryRemove(key, out var result) &&
+                lines.TryGetValue(key, out var line) && line is not null &&
+                Results.TryAdd(line, result))
+                migrated++;
+        }
+        _checker.SaveResults(Results);
+        return migrated;
+    }
 
     public void PruneToCatalog(IEnumerable<Channel> channels, bool persist)
     {
-        var validKeys = channels.Select(c => c.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var pruned = new ConcurrentDictionary<string, CheckResult>(
-            Results.Where(kv => validKeys.Contains(kv.Key)),
-            StringComparer.OrdinalIgnoreCase);
-        Results = pruned;
+        var catalog = channels as IReadOnlyList<Channel> ?? channels.ToArray();
+        MigrateToCatalog(catalog);
+        var validKeys = catalog.Select(c => c.LineKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        // 保留正在测活的字典引用，否则刷新片源后新到的探测结果只会留在旧字典里。
+        if (IsScanning)
+            _reloadedLines = validKeys;
+        var live = Results;
+        foreach (var key in live.Keys)
+            if (!validKeys.Contains(key))
+                live.TryRemove(key, out _);
         if (persist)
-            _ = Task.Run(() => _checker.SaveResults(pruned));
+            _ = Task.Run(() => _checker.SaveResults(live));
     }
 
     public void StopScan() => _checkCts?.Cancel();
@@ -90,9 +136,9 @@ public sealed class CheckController
         Action invalidateStatusColumns,
         IReadOnlyList<Channel>? subset)
     {
-        if (catalog is null || !canStart)
+        if (catalog is null || !canStart || IsScanning)
             return;
-        if (!NetworkStatus.IsOnline)
+        if (!_checker.IsOnline)
         {
             _setStatus("当前离线，已跳过测活；网络恢复后可重试。", AppStatusSeverity.Warning, false);
             return;
@@ -113,14 +159,16 @@ public sealed class CheckController
         var generation = ++_checkGeneration;
         _timeShiftCts?.Cancel();
         Interlocked.Increment(ref _timeShiftGeneration);
+        _reloadedLines = null;
         IsScanning = true;
         updateScanUi(false, true, 0);
 
-        var liveResults = new ConcurrentDictionary<string, CheckResult>(Results, StringComparer.OrdinalIgnoreCase);
-        Results = liveResults;
+        var liveResults = Results;
 
         var progress = new Progress<CheckProgress>(p =>
         {
+            if (!IsScanning || generation != _checkGeneration || _isDisposed())
+                return;
             var pct = p.Total == 0 ? 0 : (int)Math.Min(100, 100L * p.Done / p.Total);
             updateScanUi(false, true, pct);
             _setStatus($"检测中 {p.Done:N0}/{p.Total:N0} · 在线 {p.Online:N0}", AppStatusSeverity.Normal, false);
@@ -138,28 +186,17 @@ public sealed class CheckController
                 progress,
                 checkCts.Token,
                 freshTtl: forceAll ? null : ChannelChecker.FreshTtl,
-                includeTimeShift: false);
+                includeTimeShift: false,
+                keepLine: key => _reloadedLines?.Contains(key) ?? true);
             if (generation != _checkGeneration || _isDisposed())
                 return;
 
-            if (subset is null)
-            {
-                Results = new ConcurrentDictionary<string, CheckResult>(checkedResults, StringComparer.OrdinalIgnoreCase);
-            }
-            else
-            {
-                // 列表模式：只覆盖本次检测过的频道，其它频道沿用旧结果，避免状态丢失。
-                var merged = new ConcurrentDictionary<string, CheckResult>(liveResults, StringComparer.OrdinalIgnoreCase);
-                foreach (var pair in checkedResults)
-                    merged[pair.Key] = pair.Value;
-                Results = merged;
-            }
+            // 检测直接更新 liveResults，列表外的缓存已保留，不再用返回快照覆盖新到的播放结果。
             await applyFilterAsync();
 
-            var online = Results.Values.Count(r => r.IsOnline);
-            var checkedNow = checkedResults.Values.Count(r => r.CheckedAtUtc >= startedUtc);
+            var summary = ChannelChecker.Summarize(targets, checkedResults, startedUtc);
             _setStatus(
-                $"检测完成：本次检测 {checkedNow:N0} / 全部 {targets.Count:N0} 个频道，在线 {online:N0} 个",
+                $"检测完成：本次检测 {summary.Done:N0} / 共 {summary.Total:N0} 个频道，范围内在线 {summary.Online:N0} 个",
                 AppStatusSeverity.Normal,
                 false);
             StartTimeShiftBackground(targets, generation, applyFilterAsync, invalidateStatusColumns);
@@ -168,7 +205,6 @@ public sealed class CheckController
         {
             if (generation != _checkGeneration || _isDisposed())
                 return;
-            Results = new ConcurrentDictionary<string, CheckResult>(liveResults, StringComparer.OrdinalIgnoreCase);
             invalidateStatusColumns();
             _setStatus("检测已取消（已完成结果已保存）", AppStatusSeverity.Normal, false);
         }
@@ -183,6 +219,7 @@ public sealed class CheckController
             if (generation == _checkGeneration && !_isDisposed())
             {
                 IsScanning = false;
+                _reloadedLines = null;
                 updateScanUi(true, false, 0);
             }
         }
@@ -222,24 +259,22 @@ public sealed class CheckController
                 return;
             }
 
-            if (token.IsCancellationRequested || myGeneration != _timeShiftGeneration
-                || generation != _checkGeneration || _isDisposed())
-                return;
+            bool IsObsolete() => token.IsCancellationRequested || myGeneration != _timeShiftGeneration
+                || generation != _checkGeneration || _isDisposed() || !ReferenceEquals(Results, snapshot);
 
-            await Task.Run(() => _checker.SaveResults(
-                new Dictionary<string, CheckResult>(snapshot, StringComparer.OrdinalIgnoreCase)),
-                CancellationToken.None).ConfigureAwait(false);
-
-            if (_isDisposed())
+            if (probed == 0 || IsObsolete())
                 return;
 
             try
             {
+                _checker.SaveResults(snapshot);
                 await _runOnUiThread(async () =>
                 {
-                    if (_isDisposed())
+                    if (IsObsolete())
                         return;
-                    await applyFilterAsync().ConfigureAwait(false);
+                    await applyFilterAsync();
+                    if (IsObsolete())
+                        return;
                     invalidateStatusColumns();
                     _setStatus($"时移初筛完成：已补探 {probed:N0} 个在线频道（不影响测活结果）",
                         AppStatusSeverity.Normal, true);
@@ -282,7 +317,7 @@ public sealed class CheckController
     }
 
     public void UpdateSingleResult(Channel channel, CheckResult result) =>
-        Results[channel.Key] = result;
+        Results[channel.LineKey] = result;
 
     /// <summary>
     /// 依据播放器真实起播/报错结果直接更新测活状态，避免换台时并发重复探测同一地址。
@@ -290,12 +325,14 @@ public sealed class CheckController
     /// </summary>
     public void RecordPlaybackOutcome(Channel channel, CheckStatus status, long? latencyMs = null, string? error = null)
     {
-        Results.TryGetValue(channel.Key, out var prev);
+        TryGetResult(channel, out var prev);
         var updated = new CheckResult
         {
             Status = status,
             LatencyMs = latencyMs is > 0 ? latencyMs.Value : prev?.LatencyMs ?? 0,
-            HttpCode = status == CheckStatus.Online ? prev?.HttpCode ?? 200 : prev?.HttpCode,
+            HttpCode = status == CheckStatus.Online
+                ? prev?.HttpCode is >= 200 and < 300 ? prev.HttpCode : 200
+                : null,
             Error = status == CheckStatus.Online ? string.Empty : (error ?? prev?.Error ?? string.Empty),
             CheckedAtUtc = DateTimeOffset.UtcNow,
             TimeShiftStatus = prev?.TimeShiftStatus ?? TimeShiftStatus.Unknown,
@@ -303,8 +340,8 @@ public sealed class CheckController
             TimeShiftEvidence = prev?.TimeShiftEvidence ?? new TimeShiftEvidence(),
             TimeShiftCheckedAtUtc = prev?.TimeShiftCheckedAtUtc
         };
-        Results[channel.Key] = updated;
-        _checker.RecordAndQueueSave(channel.Key, updated, Results);
+        Results[channel.LineKey] = updated;
+        _checker.RecordAndQueueSave(channel.LineKey, updated, Results);
     }
 
     public void FlushPendingSave() => _checker.FlushPendingSave();

@@ -57,7 +57,7 @@ public static class LogoStore
         try
         {
             Directory.CreateDirectory(path);
-            var probe = Path.Combine(path, ".write-test");
+            var probe = Path.Combine(path, $".write-test-{Guid.NewGuid():N}");
             File.WriteAllText(probe, string.Empty);
             File.Delete(probe);
             return true;
@@ -199,17 +199,8 @@ public static class LogoStore
 
     private static void TryWriteSeedBytesToCache(byte[] bytes, string cachePath)
     {
-        try
-        {
-            if (!File.Exists(cachePath))
-            {
-                File.WriteAllBytes(cachePath, bytes);
-                RememberCachedFile(cachePath);
-            }
-        }
-        catch
-        {
-        }
+        if (CacheStore.TryWriteAtomic(cachePath, stream => stream.Write(bytes), overwrite: false))
+            RememberCachedFile(cachePath);
     }
 
     public static Image? Load(string url) => LoadCore(url, thumbnailMaxSize: null);
@@ -265,7 +256,12 @@ public static class LogoStore
     {
         try
         {
-            return File.Exists(path) ? File.ReadAllBytes(path) : null;
+            if (!File.Exists(path))
+                return null;
+            using var file = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            var bytes = new byte[checked((int)file.Length)];
+            file.ReadExactly(bytes);
+            return bytes;
         }
         catch
         {
@@ -284,10 +280,8 @@ public static class LogoStore
                 return;
 
             var path = PathFor(url);
-            var tmp = path + ".tmp";
-            File.WriteAllBytes(tmp, normalized);
-            File.Move(tmp, path, overwrite: true);
-            RememberCachedFile(path);
+            if (CacheStore.TryWriteAtomic(path, stream => stream.Write(normalized)))
+                RememberCachedFile(path);
         }
         catch
         {
@@ -324,13 +318,9 @@ public static class LogoStore
         try
         {
             using var thumb = ResizeToThumbnail(image, CacheThumbnailSize);
-            using var outStream = new MemoryStream();
-            thumb.Save(outStream, ImageFormat.Png);
             var path = PathFor(url);
-            var tmp = path + ".tmp";
-            File.WriteAllBytes(tmp, outStream.ToArray());
-            File.Move(tmp, path, overwrite: true);
-            RememberCachedFile(path);
+            if (CacheStore.TryWriteAtomic(path, stream => thumb.Save(stream, ImageFormat.Png)))
+                RememberCachedFile(path);
         }
         catch
         {
@@ -370,12 +360,7 @@ public static class LogoStore
                     using var image = Image.FromStream(stream);
                     if (image.Width <= CacheThumbnailSize && image.Height <= CacheThumbnailSize)
                         return;
-                    using var shrunk = ResizeToThumbnail(image, CacheThumbnailSize);
-                    using var outStream = new MemoryStream();
-                    shrunk.Save(outStream, ImageFormat.Png);
-                    var tmp = path + ".tmp";
-                    File.WriteAllBytes(tmp, outStream.ToArray());
-                    File.Move(tmp, path, overwrite: true);
+                    RewriteShrunk(path, image);
                 }
                 catch
                 {
@@ -393,7 +378,7 @@ public static class LogoStore
 
     private static void TryWriteMarker(string path)
     {
-        try { File.WriteAllText(path, DateTimeOffset.UtcNow.ToString("O")); } catch { }
+        CacheStore.WriteText(path, DateTimeOffset.UtcNow.ToString("O"));
     }
 
     /// <summary>把缓存文件重写为归一化小图（旧大图的懒清理）。</summary>
@@ -402,11 +387,7 @@ public static class LogoStore
         try
         {
             using var shrunk = ResizeToThumbnail(image, CacheThumbnailSize);
-            using var outStream = new MemoryStream();
-            shrunk.Save(outStream, ImageFormat.Png);
-            var tmp = path + ".tmp";
-            File.WriteAllBytes(tmp, outStream.ToArray());
-            File.Move(tmp, path, overwrite: true);
+            CacheStore.TryWriteAtomic(path, output => shrunk.Save(output, ImageFormat.Png));
         }
         catch
         {

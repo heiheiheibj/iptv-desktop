@@ -35,7 +35,7 @@ public sealed class SubtitleCoordinator : IDisposable
         _options.Normalize();
         _audioOutput = audioOutput ?? throw new ArgumentNullException(nameof(audioOutput));
         _whisper = new WhisperService(_options.Speech);
-        _translator = new HttpTranslator(_options.Translation, handler: null, () => _options.Speech.Language);
+        _translator = new HttpTranslator(_options);
         _subtitleForm = subtitleForm ?? new SubtitleForm(_options.Subtitle);
     }
 
@@ -112,7 +112,7 @@ public sealed class SubtitleCoordinator : IDisposable
         if (string.IsNullOrWhiteSpace(_options.Translation.Endpoint) ||
             string.IsNullOrWhiteSpace(_options.Translation.Model))
         {
-            StatusMessage?.Invoke("实时字幕已启动（提示：尚未配置 HTTP 翻译 Endpoint/Model，请右键「字幕」按钮填写）");
+            StatusMessage?.Invoke("实时字幕已启动（提示：请在顶部「翻译设置」填写服务地址和模型名）");
         }
     }
 

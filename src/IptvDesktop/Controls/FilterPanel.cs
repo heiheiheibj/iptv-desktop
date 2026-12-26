@@ -1,4 +1,5 @@
 using System.Drawing.Drawing2D;
+using System.Globalization;
 using IptvDesktop.UI;
 
 namespace IptvDesktop.Controls;
@@ -28,6 +29,22 @@ public sealed class FilterCriteria
 public sealed class FilterPanel : UserControl
 {
     private const string DefaultCountry = "中国大陆地区";
+    private static readonly StringComparer Pinyin = StringComparer.Create(CultureInfo.GetCultureInfo("zh-CN"), true);
+
+    private static int CountryPriority(string country) => country switch
+    {
+        DefaultCountry or "中国大陆" or "中国" => 0,
+        "中国香港" or "香港" => 1,
+        "中国澳门" or "澳门" => 2,
+        "中国台湾" or "台湾" => 3,
+        "美国" => 4,
+        "日本" => 5,
+        "韩国" => 6,
+        "英国" => 7,
+        "法国" => 8,
+        "俄罗斯" => 9,
+        _ => 10
+    };
 
     private readonly TextBox _search = new();
     private readonly Button _clearSearch = new();
@@ -198,7 +215,7 @@ public sealed class FilterPanel : UserControl
         _suppressEvents = true;
         try
         {
-            Fill(_countries, countries);
+            Fill(_countries, countries, CountryPriority);
             if (!_defaultCountryApplied)
             {
                 var index = FindItemIndex(_countries, DefaultCountry);
@@ -242,6 +259,7 @@ public sealed class FilterPanel : UserControl
             if (index >= 0)
                 list.SetItemChecked(index, true);
             _search.Clear();
+            _latency.SelectedIndex = 0;
             SetStatusFilter("全部", notify: false);
         }
         finally
@@ -568,18 +586,18 @@ public sealed class FilterPanel : UserControl
         _debounce.Start();
     }
 
-    private static void Fill(CheckedListBox list, IEnumerable<string> values)
+    private static void Fill(CheckedListBox list, IEnumerable<string> values, Func<string, int>? priority = null)
     {
         // 片源更新后保留用户已有勾选（仅剔除选项中已消失的项），避免筛选被静默重置。
         var previous = list.CheckedIndices.Cast<int>()
             .Select(i => list.Items[i].ToString())
             .Where(s => !string.IsNullOrWhiteSpace(s))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var items = values.Where(v => !string.IsNullOrWhiteSpace(v))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(v => v, StringComparer.OrdinalIgnoreCase)
-            .Cast<object>()
-            .ToArray();
+        var distinct = values.Where(v => !string.IsNullOrWhiteSpace(v)).Distinct(StringComparer.OrdinalIgnoreCase);
+        var ordered = priority is null
+            ? distinct.OrderBy(v => v, StringComparer.OrdinalIgnoreCase)
+            : distinct.OrderBy(priority).ThenBy(v => v, Pinyin);
+        var items = ordered.Cast<object>().ToArray();
         list.BeginUpdate();
         list.Items.Clear();
         list.Items.AddRange(items);

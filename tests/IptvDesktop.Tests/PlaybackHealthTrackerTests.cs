@@ -161,6 +161,82 @@ public class PlaybackHealthTrackerTests
     }
 
     [Fact]
+    public void GnuTlsModuleNameAlone_DoesNotBecomeTlsFailure()
+    {
+        Assert.Null(PlaybackHealthTracker.ClassifyLogMessage("gnutls: warning: session cache is unavailable"));
+        Assert.Null(PlaybackHealthTracker.ClassifyLogMessage("ssl: using default cipher list"));
+        Assert.Null(PlaybackHealthTracker.ClassifyLogMessage(
+            "gnutls: cannot load trusted Certificate Authorities from system: Error while reading file."));
+        Assert.Null(PlaybackHealthTracker.ClassifyLogMessage("gnutls: TLS handshake: Success."));
+        Assert.Null(PlaybackHealthTracker.ClassifyLogMessage("gnutls: Error in the pull function."));
+        Assert.Null(PlaybackHealthTracker.ClassifyLogMessage("main: SOCKS handshake failed"));
+        Assert.Equal("TLS/证书握手失败", PlaybackHealthTracker.ClassifyLogMessage(
+            "gnutls: Certificate verification failure: The certificate is NOT trusted. The certificate issuer is unknown."));
+        Assert.Equal("TLS/证书握手失败", PlaybackHealthTracker.ClassifyLogMessage("main: TLS session handshake error"));
+        Assert.Equal(
+            "TLS/证书握手失败",
+            PlaybackHealthTracker.ClassifyLogMessage("gnutls: TLS handshake failed: certificate verify failed"));
+    }
+
+    [Fact]
+    public void TrustStoreWarningDoesNotBecomeTheCauseOfALaterPlaybackFailure()
+    {
+        var tracker = new PlaybackHealthTracker();
+        tracker.BeginPlay("BLTV", T0);
+        tracker.OnLogMessage(true, "gnutls: cannot load trusted Certificate Authorities from system: Error while reading file.", T0);
+        Assert.DoesNotContain("TLS", tracker.OnEncounteredError(T0.AddSeconds(1), true)!.Message);
+    }
+
+    [Fact]
+    public void PlaybackProgressClearsFailedHandshakeFromEarlierAttempt()
+    {
+        var tracker = new PlaybackHealthTracker();
+        tracker.BeginPlay("Radio", T0);
+        tracker.OnLogMessage(true, "gnutls: TLS handshake failed", T0.AddSeconds(1));
+        tracker.OnPlaying(T0.AddSeconds(2));
+        tracker.OnTimeChanged(500, T0.AddSeconds(3));
+        Assert.DoesNotContain("TLS", tracker.OnEndReached(T0.AddSeconds(4), true)!.Message);
+    }
+
+    [Theory]
+    [InlineData("http: connection timed out after 5000 ms", "网络连接超时")]
+    [InlineData("gnutls: TLS handshake failed for stream 40452", "TLS/证书握手失败")]
+    [InlineData("http: HTTP/1.1 503 Service Unavailable", "源站服务异常 (HTTP 5xx)")]
+    [InlineData("http: HTTP 404 error", "地址不存在 (HTTP 404)")]
+    [InlineData("main: host not found", "网络连接失败或域名无法解析")]
+    [InlineData("main: file caching 1500 ms", null)]
+    public void LogClassification_UsesActualStatusCodes(string message, string? expected) =>
+        Assert.Equal(expected, PlaybackHealthTracker.ClassifyLogMessage(message));
+
+    [Fact]
+    public void RestartSameStation_ResetsProgressAndConfirmsOnlyAfterPlayingOrPositiveTime()
+    {
+        var tracker = new PlaybackHealthTracker();
+        tracker.BeginPlay("Radio", T0);
+        Assert.NotNull(tracker.BeginPlay("Radio", T0.AddSeconds(1)));
+        Assert.Null(tracker.OnTimeChanged(0, T0.AddSeconds(2)));
+        Assert.False(tracker.PlaybackConfirmed);
+        tracker.OnTimeChanged(200, T0.AddSeconds(3));
+        Assert.True(tracker.PlaybackConfirmed);
+        tracker.BeginPlay("Radio", T0.AddSeconds(4));
+        Assert.False(tracker.PlaybackConfirmed);
+        tracker.OnPlaying(T0.AddSeconds(5));
+        Assert.True(tracker.PlaybackConfirmed);
+        tracker.Stop();
+        Assert.False(tracker.PlaybackConfirmed);
+    }
+
+    [Fact]
+    public void TerminalPlayback_IgnoresLatePlayingAndDoesNotLoseError()
+    {
+        var tracker = new PlaybackHealthTracker();
+        tracker.BeginPlay("Radio", T0);
+        var failure = tracker.OnEncounteredError(T0.AddSeconds(1), true);
+        Assert.Null(tracker.OnPlaying(T0.AddSeconds(2)));
+        Assert.Same(failure, tracker.CurrentStatus);
+    }
+
+    [Fact]
     public void OfflineNetwork_ReportsLocalNetworkDisconnected()
     {
         var tracker = new PlaybackHealthTracker();

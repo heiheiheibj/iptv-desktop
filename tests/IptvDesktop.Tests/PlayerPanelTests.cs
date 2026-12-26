@@ -435,6 +435,7 @@ public class PlayerPanelTests
             var due = store.PopNextDue(now.AddMinutes(3));
             Assert.NotNull(due);
             Assert.Equal("t1", due!.Id);
+            Assert.True(store.CompleteStarted(due));
             Assert.Equal(1, store.Count);
 
             Assert.True(store.Remove("t2"));

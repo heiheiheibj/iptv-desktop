@@ -7,7 +7,8 @@ public enum CheckStatus
     HttpError,
     Timeout,
     NetworkError,
-    InvalidUrl
+    InvalidUrl,
+    InvalidContent
 }
 
 /// <summary>时移能力证据等级。语义由 v0.4 开发文档第 4、8、9 节定义。</summary>
@@ -77,6 +78,7 @@ public sealed class CheckResult
     {
         CheckStatus.Online => "在线",
         CheckStatus.HttpError => $"HTTP {HttpCode}",
+        CheckStatus.InvalidContent => "内容无效",
         CheckStatus.Timeout => "超时",
         CheckStatus.NetworkError => "网络错误",
         CheckStatus.InvalidUrl => "地址无效",

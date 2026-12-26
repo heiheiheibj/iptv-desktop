@@ -1,5 +1,6 @@
-using System.Net;
 using IptvDesktop.Models;
+using System.Net.Http.Headers;
+using System.Text;
 
 namespace IptvDesktop.Services;
 
@@ -12,16 +13,21 @@ public sealed class CatalogService
     private const string CatalogFile = "catalog.json";
     private const string SummaryFile = "catalog-summary.txt";
     private const int LoadTimeoutSeconds = 12;
+    private const long MaxRemoteM3uBytes = 32L * 1024 * 1024;
+    private const long MaxLocalM3uBytes = 128L * 1024 * 1024;
 
     private readonly HttpClient _httpClient;
     private readonly Func<bool> _isOnline;
     private readonly Func<Catalog?> _readCache;
+    private readonly Func<Catalog, bool> _writeCache;
 
-    public CatalogService(HttpClient httpClient, Func<bool>? isOnline = null, Func<Catalog?>? readCache = null)
+    public CatalogService(HttpClient httpClient, Func<bool>? isOnline = null,
+        Func<Catalog?>? readCache = null, Func<Catalog, bool>? writeCache = null)
     {
         _httpClient = httpClient;
         _isOnline = isOnline ?? (() => NetworkStatus.IsOnline);
         _readCache = readCache ?? ReadCachedFromDisk;
+        _writeCache = writeCache ?? WriteCacheToDisk;
     }
 
     public static HttpClient CreateHttpClient()
@@ -36,14 +42,20 @@ public sealed class CatalogService
         if (cached is not null)
         {
             cached.FromCache = true;
+            var rebuildSummary = cached.Summary?.Total != cached.Channels.Count;
             foreach (var channel in cached.Channels)
             {
                 var renamed = string.Equals(channel.Country, "中国", StringComparison.Ordinal);
                 if (renamed)
+                {
                     channel.Country = "中国大陆地区";
+                    rebuildSummary = true;
+                }
                 if (renamed || string.IsNullOrEmpty(channel.SearchBlob))
                     channel.SearchBlob = BuildSearchBlob(channel);
             }
+            if (rebuildSummary)
+                cached.Summary = BuildSummary(cached.Channels, DefaultSourceUrl, cached.EpgUrl);
         }
         return cached;
     }
@@ -89,28 +101,15 @@ public sealed class CatalogService
             try
             {
                 progress?.Report("正在从内置片源读取频道…");
-                var text = await File.ReadAllTextAsync(BundledM3uPath, cancellationToken).ConfigureAwait(false);
-                var parsed = M3uParser.Parse(text);
-                var channels = Dedupe(parsed.Channels);
-                var summary = BuildSummary(channels, sourceUrl, parsed.EpgUrl);
-                var oldKeys = cached?.Channels.Select(c => c.Key).ToHashSet(StringComparer.OrdinalIgnoreCase)
-                              ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                var newKeys = channels.Select(c => c.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                var result = new Catalog
-                {
-                    Channels = channels,
-                    EpgUrl = parsed.EpgUrl,
-                    Summary = summary,
-                    FromCache = false,
-                    LoadedAt = DateTimeOffset.UtcNow,
-                    AddedSincePrevious = newKeys.Count(k => !oldKeys.Contains(k)),
-                    RemovedSincePrevious = oldKeys.Count(k => !newKeys.Contains(k))
-                };
-                CacheStore.WriteJson(CatalogFile, result);
-                CacheStore.WriteText(SummaryFile, summary.ToReadableText());
-                RecordChange(result.AddedSincePrevious, result.RemovedSincePrevious, channels.Count);
-                progress?.Report($"内置片源加载完成：{channels.Count} 个频道");
+                var text = await ReadFileTextWithLimitAsync(BundledM3uPath, MaxLocalM3uBytes, cancellationToken)
+                    .ConfigureAwait(false);
+                var result = ParseAndSave(text, sourceUrl, cached, preserveCustom: false, cancellationToken);
+                progress?.Report($"内置片源加载完成：{result.Channels.Count} 个频道");
                 return result;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -152,39 +151,13 @@ public sealed class CatalogService
             response.EnsureSuccessStatusCode();
 
             progress?.Report("正在解析频道…");
-            var text = await response.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+            var text = await ReadTextWithLimitAsync(response.Content, MaxRemoteM3uBytes, token)
+                .ConfigureAwait(false);
 
             // 解析、去重、统计与写盘全在后台线程完成，避免阻塞 UI 线程。
-            var catalog = await Task.Run(() =>
-            {
-                var parsed = M3uParser.Parse(text);
-                var channels = Dedupe(parsed.Channels);
-
-                var oldKeys = cached?.Channels.Select(ChannelKey).ToHashSet(StringComparer.OrdinalIgnoreCase)
-                              ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                var newKeys = channels.Select(ChannelKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                var added = newKeys.Count(k => !oldKeys.Contains(k));
-                var removed = oldKeys.Count(k => !newKeys.Contains(k));
-
-                var summary = BuildSummary(channels, sourceUrl, parsed.EpgUrl);
-                var result = new Catalog
-                {
-                    Channels = channels,
-                    EpgUrl = parsed.EpgUrl,
-                    Summary = summary,
-                    FromCache = false,
-                    AddedSincePrevious = added,
-                    RemovedSincePrevious = removed,
-                    LoadedAt = DateTimeOffset.UtcNow
-                };
-
-                CacheStore.WriteJson(CatalogFile, result);
-                CacheStore.WriteText(SummaryFile, summary.ToReadableText());
-                RecordChange(added, removed, channels.Count);
-                progress?.Report($"片源更新完成：新增 {added}，移除 {removed}，现有 {channels.Count} 个频道（跳过 {parsed.SkippedLines} 行）");
-                return result;
-            }, token).ConfigureAwait(false);
-
+            var catalog = await Task.Run(
+                () => ParseAndSave(text, sourceUrl, cached, preserveCustom: true, token), token).ConfigureAwait(false);
+            progress?.Report($"片源更新完成：新增 {catalog.AddedSincePrevious}，移除 {catalog.RemovedSincePrevious}，现有 {catalog.Channels.Count} 个频道");
             return catalog;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -212,6 +185,75 @@ public sealed class CatalogService
         }
     }
 
+    private Catalog ParseAndSave(
+        string text, string sourceUrl, Catalog? cached, bool preserveCustom, CancellationToken token)
+    {
+        var parsed = M3uParser.Parse(text);
+        var channels = Dedupe(parsed.Channels);
+        // 必须在合入自定义频道之前验证上游结果，防止 HTTP 200 的错误页覆盖可用目录。
+        if (channels.Count == 0)
+            throw new InvalidDataException("片源未包含有效频道");
+
+        var epgUrl = parsed.EpgUrl;
+        if (preserveCustom && cached is not null)
+        {
+            var custom = cached.Channels.Where(c => c.IsCustomImported).ToList();
+            if (custom.Count > 0)
+            {
+                // 用户导入项按地址覆盖公共片源，保留用户设置的名称、请求头和自定义标识。
+                // 片源目录本身仍按线路键去重，同地址不同请求头的公共线路不会互相覆盖。
+                var urls = custom.Select(c => c.Url).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                channels.RemoveAll(c => urls.Contains(c.Url));
+                channels.AddRange(custom);
+                epgUrl ??= cached.EpgUrl;
+            }
+        }
+
+        channels = channels.OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase).ToList();
+        var oldKeys = cached?.Channels.Select(c => c.LineKey).ToHashSet(StringComparer.OrdinalIgnoreCase) ?? [];
+        var newKeys = channels.Select(c => c.LineKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var result = new Catalog
+        {
+            Channels = channels,
+            EpgUrl = epgUrl,
+            Summary = BuildSummary(channels, sourceUrl, epgUrl),
+            AddedSincePrevious = newKeys.Count(k => !oldKeys.Contains(k)),
+            RemovedSincePrevious = oldKeys.Count(k => !newKeys.Contains(k))
+        };
+        token.ThrowIfCancellationRequested();
+        if (!_writeCache(result))
+            result.DegradedReason = "新片源仅本次可用，缓存写入失败";
+        return result;
+    }
+
+    internal async Task<Catalog?> ImportAndSaveAsync(Catalog current, string source, CancellationToken token)
+    {
+        var (channels, added, epgUrl) = await MergeCustomM3uAsync(current, source, token).ConfigureAwait(false);
+        if (added == 0)
+            return null;
+
+        var updated = new Catalog
+        {
+            Channels = channels,
+            EpgUrl = string.IsNullOrWhiteSpace(current.EpgUrl) ? epgUrl : current.EpgUrl,
+            AddedSincePrevious = added
+        };
+        updated.Summary = BuildSummary(channels, DefaultSourceUrl, updated.EpgUrl);
+        token.ThrowIfCancellationRequested();
+        if (!_writeCache(updated))
+            throw new IOException("无法保存频道目录，请检查缓存目录权限和磁盘空间。");
+        return updated;
+    }
+
+    private bool WriteCacheToDisk(Catalog catalog)
+    {
+        if (!CacheStore.TryWriteJson(CatalogFile, catalog))
+            return false;
+        CacheStore.WriteText(SummaryFile, catalog.Summary.ToReadableText());
+        RecordChange(catalog.AddedSincePrevious, catalog.RemovedSincePrevious, catalog.Channels.Count);
+        return true;
+    }
+
     private static Catalog EmptyCatalog(string reason) => new()
     {
         DegradedReason = reason,
@@ -227,8 +269,7 @@ public sealed class CatalogService
 
     private static List<Channel> Dedupe(IEnumerable<Channel> channels)
     {
-        var seenUrl = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var seenId = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenLineKey = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var result = new List<Channel>();
 
         foreach (var channel in channels)
@@ -236,17 +277,14 @@ public sealed class CatalogService
             if (string.IsNullOrWhiteSpace(channel.Url))
                 continue;
 
-            if (!seenUrl.Add(channel.Url.Trim()))
-                continue;
-
-            if (!string.IsNullOrWhiteSpace(channel.Id) && !seenId.Add(channel.Id.Trim()))
+            if (!seenLineKey.Add(channel.LineKey))
                 continue;
 
             channel.SearchBlob = BuildSearchBlob(channel);
             result.Add(channel);
         }
 
-        return result.OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase).ToList();
+        return result;
     }
 
     private static CatalogSummary BuildSummary(List<Channel> channels, string sourceUrl, string? epgUrl)
@@ -269,8 +307,6 @@ public sealed class CatalogService
 
         return summary;
     }
-
-    private static string ChannelKey(Channel channel) => channel.Key;
 
     private static string BuildSearchBlob(Channel channel) => string.Join("\n",
         channel.Name, channel.RawName, channel.Id, channel.Country, channel.CountryCode,
@@ -304,27 +340,43 @@ public sealed class CatalogService
         Channel failedChannel,
         ISet<string> triedUrls,
         Func<Channel, CheckResult?>? resultProvider = null,
-        Func<string, int>? stabilityPenaltyProvider = null)
+        Func<string, int>? stabilityPenaltyProvider = null,
+        Func<Channel, int>? stabilityChannelPenaltyProvider = null)
     {
         var target = NormalizeChannelMatchName(failedChannel.Name);
-        if (string.IsNullOrEmpty(target))
-            return null;
+        var failedKey = failedChannel.LineKey;
+        var id = failedChannel.Id.Trim();
 
+        // 同 ID 的别名也可用。仅按台名匹配时，排除明确来自其他地区的同名频道。
         return channels
-            .Where(c => !string.IsNullOrWhiteSpace(c.Url) &&
-                        !triedUrls.Contains(c.Url) &&
-                        !string.Equals(c.Url, failedChannel.Url, StringComparison.OrdinalIgnoreCase) &&
-                        string.Equals(NormalizeChannelMatchName(c.Name), target, StringComparison.OrdinalIgnoreCase))
-            .OrderBy(c =>
+            .Where(c => !string.IsNullOrWhiteSpace(c.Url) && !triedUrls.Contains(c.LineKey) && c.LineKey != failedKey)
+            .Select(c => new
             {
-                var res = resultProvider?.Invoke(c);
-                if (res is { Status: CheckStatus.Online }) return 0;
-                if (res is null || res.Status == CheckStatus.Unknown) return 1;
-                return 2;
+                Channel = c,
+                SameId = id.Length > 0 && string.Equals(c.Id.Trim(), id, StringComparison.OrdinalIgnoreCase),
+                Region = RegionRank(failedChannel, c)
             })
-            .ThenBy(c => stabilityPenaltyProvider?.Invoke(c.Url) ?? 0)
-            .ThenBy(c => resultProvider?.Invoke(c)?.LatencyMs is > 0 and var ms ? ms : int.MaxValue)
+            .Where(x => x.SameId || x.Region < 2 && target.Length > 0 &&
+                string.Equals(NormalizeChannelMatchName(x.Channel.Name), target, StringComparison.OrdinalIgnoreCase))
+            .Select(x => (Match: x, Result: resultProvider?.Invoke(x.Channel)))
+            .OrderByDescending(x => x.Match.SameId)
+            .ThenBy(x => x.Match.Region)
+            .ThenBy(x => x.Result is { IsOnline: true } ? 0 : x.Result is null or { Status: CheckStatus.Unknown } ? 1 : 2)
+            .ThenBy(x => stabilityChannelPenaltyProvider?.Invoke(x.Match.Channel)
+                ?? stabilityPenaltyProvider?.Invoke(x.Match.Channel.Url) ?? 0)
+            .ThenBy(x => x.Result?.LatencyMs is > 0 and var ms ? ms : long.MaxValue)
+            .Select(x => x.Match.Channel)
             .FirstOrDefault();
+    }
+
+    private static int RegionRank(Channel first, Channel other)
+    {
+        if (!string.IsNullOrWhiteSpace(first.CountryCode) && !string.IsNullOrWhiteSpace(other.CountryCode))
+            return string.Equals(first.CountryCode, other.CountryCode, StringComparison.OrdinalIgnoreCase) ? 0 : 2;
+        if (string.IsNullOrWhiteSpace(first.Country) || first.Country == "其他" ||
+            string.IsNullOrWhiteSpace(other.Country) || other.Country == "其他")
+            return 1;
+        return string.Equals(first.Country, other.Country, StringComparison.OrdinalIgnoreCase) ? 0 : 2;
     }
 
     public async Task<(List<Channel> Channels, int Added, string? EpgUrl)> MergeCustomM3uAsync(
@@ -349,11 +401,18 @@ public sealed class CatalogService
             isRemoteSource = true;
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             cts.CancelAfter(TimeSpan.FromSeconds(15));
-            text = await _httpClient.GetStringAsync(validatedUri, cts.Token).ConfigureAwait(false);
+            using var request = new HttpRequestMessage(HttpMethod.Get, validatedUri);
+            request.Headers.TryAddWithoutValidation("User-Agent", "IptvDesktop/1.0");
+            using var response = await _httpClient.SendAsync(
+                request, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+            text = await ReadTextWithLimitAsync(response.Content, MaxRemoteM3uBytes, cts.Token)
+                .ConfigureAwait(false);
         }
         else if (File.Exists(trimmed))
         {
-            text = await File.ReadAllTextAsync(trimmed, cancellationToken).ConfigureAwait(false);
+            text = await ReadFileTextWithLimitAsync(trimmed, MaxLocalM3uBytes, cancellationToken)
+                .ConfigureAwait(false);
         }
         else
         {
@@ -361,8 +420,8 @@ public sealed class CatalogService
         }
 
         var parsed = M3uParser.Parse(text);
-        var seenUrl = existingCatalog.Channels
-            .Select(c => c.Url.Trim())
+        var seenLineKey = existingCatalog.Channels
+            .Select(c => c.LineKey)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         var merged = new List<Channel>(existingCatalog.Channels.Count + parsed.Channels.Count);
@@ -371,7 +430,7 @@ public sealed class CatalogService
         int added = 0;
         foreach (var ch in parsed.Channels)
         {
-            if (string.IsNullOrWhiteSpace(ch.Url) || !seenUrl.Add(ch.Url.Trim()))
+            if (string.IsNullOrWhiteSpace(ch.Url) || !seenLineKey.Add(ch.LineKey))
                 continue;
             // 若频道为 HTTP/HTTPS 链接，禁止包含回环/元数据地址；若来自远端订阅链接，则同样禁止内网 IP（本地 M3U 保留局域网 IPTV 代理支持）。
             if (Uri.TryCreate(ch.Url.Trim(), UriKind.Absolute, out var chUri)
@@ -393,5 +452,65 @@ public sealed class CatalogService
 
         merged = merged.OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase).ToList();
         return (merged, added, parsed.EpgUrl);
+    }
+
+    private static async Task<string> ReadFileTextWithLimitAsync(
+        string path,
+        long maxBytes,
+        CancellationToken cancellationToken)
+    {
+        var length = new FileInfo(path).Length;
+        if (length > maxBytes)
+            throw new InvalidDataException($"M3U 文件超过大小上限（{maxBytes / (1024 * 1024)} MB）");
+
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+            bufferSize: 64 * 1024, useAsync: true);
+        using var content = new StreamContent(stream);
+        return await ReadTextWithLimitAsync(content, maxBytes, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task<string> ReadTextWithLimitAsync(
+        HttpContent content,
+        long maxBytes,
+        CancellationToken cancellationToken)
+    {
+        var declared = content.Headers.ContentLength;
+        if (declared is > 0 && declared.Value > maxBytes)
+            throw new InvalidDataException($"远程 M3U 响应超过大小上限（{maxBytes / (1024 * 1024)} MB）");
+
+        await using var input = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        await using var buffer = new MemoryStream();
+        var chunk = new byte[64 * 1024];
+        long total = 0;
+        while (true)
+        {
+            var read = await input.ReadAsync(chunk.AsMemory(), cancellationToken).ConfigureAwait(false);
+            if (read == 0)
+                break;
+            total += read;
+            if (total > maxBytes)
+                throw new InvalidDataException($"远程 M3U 响应超过大小上限（{maxBytes / (1024 * 1024)} MB）");
+            await buffer.WriteAsync(chunk.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+        }
+
+        buffer.Position = 0;
+        var encoding = ResolveEncoding(content.Headers.ContentType);
+        using var reader = new StreamReader(buffer, encoding, detectEncodingFromByteOrderMarks: true);
+        return await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static Encoding ResolveEncoding(MediaTypeHeaderValue? contentType)
+    {
+        if (string.IsNullOrWhiteSpace(contentType?.CharSet))
+            return new UTF8Encoding(false, true);
+        try
+        {
+            return Encoding.GetEncoding(contentType.CharSet.Trim('"', '\''),
+                EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
+        }
+        catch
+        {
+            return new UTF8Encoding(false, true);
+        }
     }
 }

@@ -46,8 +46,6 @@ public sealed class EpgService
         var now = DateTimeOffset.UtcNow;
         var current = programs.LastOrDefault(p => p.Start <= now && p.End > now);
         var next = programs.FirstOrDefault(p => p.Start > now);
-        if (current is null && next is null)
-            next = programs.FirstOrDefault(p => p.Start > now.AddDays(-1));
         return (current, next);
     }
 
@@ -99,6 +97,7 @@ public sealed class EpgService
 
     private Task<Dictionary<string, List<EpgProgram>>?> GetIndexAsync(string url, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         Task<Dictionary<string, List<EpgProgram>>?>? running = null;
         lock (_cacheLock)
         {
@@ -116,7 +115,8 @@ public sealed class EpgService
                 }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             }
         }
-        return running;
+        // 换台只取消当前调用者的等待，其他频道仍可复用同一次下载。
+        return running.WaitAsync(ct);
     }
 
     private async Task<Dictionary<string, List<EpgProgram>>?> FetchIndexAsync(string url)
@@ -126,19 +126,21 @@ public sealed class EpgService
 
         try
         {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var token = timeout.Token;
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             request.Headers.TryAddWithoutValidation("User-Agent", "IptvDesktop/1.0");
             request.Headers.TryAddWithoutValidation("Accept-Encoding", "gzip");
             using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
-                CancellationToken.None).ConfigureAwait(false);
+                token).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
 
-            await using var raw = await response.Content.ReadAsStreamAsync(CancellationToken.None).ConfigureAwait(false);
+            await using var raw = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
             var isGzip = string.Equals(response.Content.Headers.ContentEncoding.FirstOrDefault(), "gzip",
                 StringComparison.OrdinalIgnoreCase);
             Stream stream = isGzip ? new GZipStream(raw, CompressionMode.Decompress) : raw;
             using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-            var doc = XDocument.Parse(await reader.ReadToEndAsync().ConfigureAwait(false));
+            var doc = await XDocument.LoadAsync(reader, LoadOptions.None, token).ConfigureAwait(false);
 
             var index = new Dictionary<string, List<EpgProgram>>(StringComparer.OrdinalIgnoreCase);
             foreach (var node in doc.Descendants("programme"))

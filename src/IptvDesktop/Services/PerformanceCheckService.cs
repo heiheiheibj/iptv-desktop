@@ -174,7 +174,7 @@ public static class PerformanceCheckService
                 }
                 else
                 {
-                    translationNote = "翻译接口未返回内容（请确认 Ollama 服务与模型已启动）";
+                    translationNote = translator.LastErrorMessage ?? "翻译接口未返回内容，请检查模型和服务地址。";
                 }
             }
             catch (OperationCanceledException)

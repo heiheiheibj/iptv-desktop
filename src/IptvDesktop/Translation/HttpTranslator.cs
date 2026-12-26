@@ -1,14 +1,12 @@
-using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using IptvDesktop.Config;
 using IptvDesktop.Services;
 
 namespace IptvDesktop.Translation;
 
 /// <summary>
-/// Configurable OpenAI-compatible HTTP Chat Completions translator.
+/// Configurable HTTP subtitle translator.
 /// Reads Endpoint, ApiKey, Model and TimeoutSeconds from <see cref="SubtitleOptions.TranslationOptions"/>,
 /// preserves a 1-sentence weak reference context for pronoun resolution, and never throws on network errors.
 /// </summary>
@@ -65,16 +63,9 @@ public sealed class HttpTranslator : ITranslator, IDisposable
             _ => SystemPrompt
         };
 
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-    };
-
-    private readonly SubtitleOptions.TranslationOptions _options;
+    private readonly Func<SubtitleOptions.TranslationOptions> _getOptions;
     private readonly Func<string> _getSourceLanguage;
     private readonly HttpClient _httpClient;
-    private readonly bool _ownsHttpClient;
     private readonly object _contextGate = new();
 
     private string? _lastSource;
@@ -90,18 +81,17 @@ public sealed class HttpTranslator : ITranslator, IDisposable
         HttpMessageHandler? handler = null,
         Func<string>? getSourceLanguage = null)
     {
-        _options = options ?? throw new ArgumentNullException(nameof(options));
+        ArgumentNullException.ThrowIfNull(options);
+        _getOptions = () => options;
         _getSourceLanguage = getSourceLanguage ?? (() => "en");
-        if (handler is not null)
-        {
-            _httpClient = new HttpClient(handler, disposeHandler: false);
-            _ownsHttpClient = true;
-        }
-        else
-        {
-            _httpClient = new HttpClient();
-            _ownsHttpClient = true;
-        }
+        _httpClient = TranslationApi.CreateClient(handler);
+    }
+
+    internal HttpTranslator(SubtitleOptions options)
+        : this(options.Translation, null, () => options.Speech.Language)
+    {
+        // 设置窗口保存时整体替换 Translation，每个请求始终读取同一组地址和密钥。
+        _getOptions = () => options.Translation;
     }
 
     public void ClearContext()
@@ -119,33 +109,18 @@ public sealed class HttpTranslator : ITranslator, IDisposable
     /// </summary>
     public async Task WarmUpAsync(CancellationToken cancellationToken = default)
     {
-        if (_disposed || string.IsNullOrWhiteSpace(_options.Endpoint) || string.IsNullOrWhiteSpace(_options.Model))
-            return;
-
-        var endpoint = ResolveChatCompletionsUrl(_options.Endpoint);
-        if (!IsLocalhostUrl(endpoint))
+        var options = _getOptions();
+        if (_disposed || !TranslationProtocol.IsLocalOllama(options) || string.IsNullOrWhiteSpace(options.Model))
             return;
 
         try
         {
-            var payload = new ChatCompletionRequest
-            {
-                Model = _options.Model.Trim(),
-                Temperature = 0.0,
-                MaxTokens = 1,
-                KeepAlive = "15m",
-                Messages = new[] { new ChatMessage("user", "Hi") }
-            };
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            cts.CancelAfter(TimeSpan.FromSeconds(Math.Min(15, _options.TimeoutSeconds + 5)));
-            var json = JsonSerializer.Serialize(payload, JsonOptions);
-            using var req = new HttpRequestMessage(HttpMethod.Post, endpoint)
-            {
-                Content = new StringContent(json, Encoding.UTF8, "application/json")
-            };
+            cts.CancelAfter(TimeSpan.FromSeconds(Math.Min(15, options.TimeoutSeconds + 5)));
+            using var req = new TranslationApi(options).Translate(options, null, "Hi", false, warmup: true);
             using var resp = await _httpClient.SendAsync(req, cts.Token).ConfigureAwait(false);
             if (resp.IsSuccessStatusCode)
-                AppLog.Info($"[Translate] 本地模型预热完成：{_options.Model}");
+                AppLog.Info($"[Translate] 本地模型预热完成：{options.Model}");
         }
         catch
         {
@@ -165,10 +140,10 @@ public sealed class HttpTranslator : ITranslator, IDisposable
         if (_disposed || string.IsNullOrWhiteSpace(englishText))
             return string.Empty;
 
-        var endpoint = ResolveChatCompletionsUrl(_options.Endpoint);
-        if (string.IsNullOrEmpty(endpoint) || string.IsNullOrWhiteSpace(_options.Model))
+        var options = _getOptions();
+        if (string.IsNullOrWhiteSpace(options.Endpoint) || string.IsNullOrWhiteSpace(options.Model))
         {
-            const string msg = "翻译未配置：请右键「字幕」→「字幕与翻译设置」填写 Endpoint 和模型名";
+            const string msg = "翻译未配置：请在顶部「翻译设置」填写服务地址和模型名";
             if (!_loggedMissingConfig)
             {
                 _loggedMissingConfig = true;
@@ -181,48 +156,29 @@ public sealed class HttpTranslator : ITranslator, IDisposable
         string sourceLang = _getSourceLanguage();
         string systemPrompt = BuildSystemPrompt(sourceLang);
         string userPrompt = BuildUserPrompt(englishText.Trim(), sourceLang);
-        bool useStream = _options.StreamOutput && onStreamDelta is not null;
-        var payload = new ChatCompletionRequest
-        {
-            Model = _options.Model.Trim(),
-            Temperature = Math.Clamp(_options.Temperature, 0, 1),
-            MaxTokens = Math.Clamp(_options.MaxTokens, 32, 1024),
-            Stream = useStream ? true : null,
-            KeepAlive = IsLocalhostUrl(endpoint) ? "15m" : null,
-            Messages = new[]
-            {
-                new ChatMessage("system", systemPrompt),
-                new ChatMessage("user", userPrompt)
-            }
-        };
+        bool useStream = options.StreamOutput && onStreamDelta is not null;
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(TimeSpan.FromSeconds(_options.TimeoutSeconds));
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(options.TimeoutSeconds));
 
         try
         {
-            var json = JsonSerializer.Serialize(payload, JsonOptions);
-            using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
-            {
-                Content = new StringContent(json, Encoding.UTF8, "application/json")
-            };
-
-            if (!string.IsNullOrWhiteSpace(_options.ApiKey))
-                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _options.ApiKey.Trim());
-
+            var api = new TranslationApi(options);
+            using var request = api.Translate(options, systemPrompt, userPrompt, useStream);
             var completionOption = useStream ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead;
             using var response = await _httpClient.SendAsync(request, completionOption, timeoutCts.Token).ConfigureAwait(false);
 
             if (!response.IsSuccessStatusCode)
             {
-                var errBody = await response.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
                 var status = (int)response.StatusCode;
-                AppLog.Warn($"[Translate] HTTP {status}: {Truncate(errBody, 200)}");
+                AppLog.Warn($"[Translate] HTTP {status}");
                 var userMsg = status switch
                 {
                     401 or 403 => $"翻译鉴权失败（HTTP {status}）：请检查 API Key 是否正确",
-                    404 => $"翻译接口或模型不存在（HTTP 404）：请确认模型「{_options.Model.Trim()}」与 Endpoint 正确",
-                    >= 500 => $"翻译服务端异常（HTTP {status}）：请检查 Ollama 或翻译服务状态",
+                    404 => $"翻译接口或模型不存在（HTTP 404）：请确认模型「{options.Model.Trim()}」与 Endpoint 正确",
+                    400 => "翻译请求被拒绝（HTTP 400），请检查协议、模型和参数",
+                    429 => "翻译请求过于频繁或额度不足（HTTP 429）",
+                    >= 500 => $"翻译服务端异常（HTTP {status}）：请检查翻译服务状态",
                     _ => $"翻译请求失败（HTTP {status}）"
                 };
                 ReportFailure(userMsg);
@@ -233,19 +189,21 @@ public sealed class HttpTranslator : ITranslator, IDisposable
             var mediaType = response.Content.Headers.ContentType?.MediaType;
             if (useStream && string.Equals(mediaType, "text/event-stream", StringComparison.OrdinalIgnoreCase))
             {
-                translated = await ReadSseStreamAsync(response.Content, onStreamDelta!, timeoutCts.Token).ConfigureAwait(false);
+                translated = await ReadSseStreamAsync(api, response.Content, onStreamDelta!, timeoutCts.Token).ConfigureAwait(false);
             }
             else
             {
                 var body = await response.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
-                translated = ExtractContent(body, out var parseError);
-                if (parseError)
-                    ReportFailure("翻译响应解析失败：服务端返回非标准 OpenAI 格式");
+                using var doc = JsonDocument.Parse(body);
+                translated = api.ReadText(doc.RootElement, stream: false);
             }
 
+            timeoutCts.Token.ThrowIfCancellationRequested();
             if (string.IsNullOrWhiteSpace(translated))
+            {
+                ReportFailure("翻译接口未返回译文，请检查协议、所选模型和输出上限。");
                 return string.Empty;
-
+            }
             LastErrorMessage = null;
             translated = translated.Trim();
             if (!isPartial)
@@ -264,25 +222,32 @@ public sealed class HttpTranslator : ITranslator, IDisposable
         }
         catch (OperationCanceledException)
         {
-            AppLog.Warn($"[Translate] 请求超时（>{_options.TimeoutSeconds}s），已丢弃本句");
-            ReportFailure($"翻译请求超时（>{_options.TimeoutSeconds}s）：模型响应过慢或服务负载过高");
+            AppLog.Warn($"[Translate] 请求超时（>{options.TimeoutSeconds}s），已丢弃本句");
+            ReportFailure($"翻译请求超时（>{options.TimeoutSeconds}s）：模型响应过慢或服务负载过高");
             return string.Empty;
         }
-        catch (HttpRequestException ex)
+        catch (HttpRequestException)
         {
-            AppLog.Warn($"[Translate] 请求连接失败：{ex.Message}");
-            ReportFailure("无法连接翻译服务：请确认 Ollama 已启动或网络连接正常");
-            return string.Empty;
+            ReportFailure("无法连接翻译服务，请检查服务地址及网络连接。");
+        }
+        catch (InvalidDataException ex)
+        {
+            ReportFailure(ex.Message);
+        }
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException)
+        {
+            ReportFailure("翻译响应解析失败，请检查所选协议。");
         }
         catch (Exception ex)
         {
-            AppLog.Warn($"[Translate] 请求失败（已忽略）：{ex.Message}");
-            ReportFailure($"翻译请求失败：{ex.Message}");
-            return string.Empty;
+            AppLog.Warn($"[Translate] 请求失败（{ex.GetType().Name}）");
+            ReportFailure("翻译请求失败，请检查服务地址、密钥及模型名。");
         }
+        return string.Empty;
     }
 
     private static async Task<string> ReadSseStreamAsync(
+        TranslationApi api,
         HttpContent content,
         Action<string> onStreamDelta,
         CancellationToken cancellationToken)
@@ -301,10 +266,19 @@ public sealed class HttpTranslator : ITranslator, IDisposable
                 continue;
 
             var data = line[5..].Trim();
-            if (data.Length == 0 || data == "[DONE]")
-                break;
+            if (data.Length == 0) continue;
+            if (data == "[DONE]") break;
 
-            var delta = ExtractDeltaContent(data);
+            string delta;
+            try
+            {
+                using var frame = JsonDocument.Parse(data);
+                delta = api.ReadText(frame.RootElement, stream: true);
+            }
+            catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException)
+            {
+                continue; // 忽略心跳或单个损坏的帧。
+            }
             if (string.IsNullOrEmpty(delta))
                 continue;
 
@@ -320,30 +294,6 @@ public sealed class HttpTranslator : ITranslator, IDisposable
         }
 
         return sb.ToString();
-    }
-
-    private static string? ExtractDeltaContent(string jsonText)
-    {
-        try
-        {
-            using var doc = JsonDocument.Parse(jsonText);
-            if (!doc.RootElement.TryGetProperty("choices", out var choices) || choices.GetArrayLength() == 0)
-                return null;
-            var first = choices[0];
-            if (first.TryGetProperty("delta", out var delta) &&
-                delta.TryGetProperty("content", out var content) &&
-                content.ValueKind == JsonValueKind.String)
-                return content.GetString();
-            if (first.TryGetProperty("message", out var msg) &&
-                msg.TryGetProperty("content", out var msgContent) &&
-                msgContent.ValueKind == JsonValueKind.String)
-                return msgContent.GetString();
-        }
-        catch
-        {
-            // 单帧 SSE 解析异常跳过即可，不中断整段流。
-        }
-        return null;
     }
 
     private string BuildUserPrompt(string currentText, string sourceLanguage)
@@ -368,27 +318,10 @@ public sealed class HttpTranslator : ITranslator, IDisposable
 
     public static string ResolveChatCompletionsUrl(string? rawEndpoint)
     {
-        if (string.IsNullOrWhiteSpace(rawEndpoint))
-            return string.Empty;
-
-        var trimmed = rawEndpoint.Trim();
-        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
-            return trimmed;
-
-        var path = uri.AbsolutePath.TrimEnd('/');
-        if (path.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase) ||
-            !string.IsNullOrEmpty(uri.Query))
-        {
-            return trimmed;
-        }
-
-        if (path.EndsWith("/v1", StringComparison.OrdinalIgnoreCase))
-            return trimmed.TrimEnd('/') + "/chat/completions";
-
-        if (string.IsNullOrEmpty(path))
-            return trimmed.TrimEnd('/') + "/v1/chat/completions";
-
-        return trimmed;
+        if (!Uri.TryCreate(rawEndpoint?.Trim(), UriKind.Absolute, out var uri) || uri.Scheme is not ("https" or "http"))
+            return rawEndpoint?.Trim() ?? string.Empty;
+        return new TranslationApi(new SubtitleOptions.TranslationOptions { Endpoint = uri.AbsoluteUri })
+            .TranslationUrl("", false).AbsoluteUri;
     }
 
     private void ReportFailure(string userMessage)
@@ -397,69 +330,11 @@ public sealed class HttpTranslator : ITranslator, IDisposable
         TranslationFailed?.Invoke(userMessage);
     }
 
-    private static string ExtractContent(string responseJson, out bool parseError)
-    {
-        parseError = false;
-        try
-        {
-            using var doc = JsonDocument.Parse(responseJson);
-            if (!doc.RootElement.TryGetProperty("choices", out var choices) || choices.GetArrayLength() == 0)
-                return string.Empty;
-
-            var first = choices[0];
-            if (first.TryGetProperty("message", out var msg) &&
-                msg.TryGetProperty("content", out var content) &&
-                content.ValueKind == JsonValueKind.String)
-            {
-                return content.GetString() ?? string.Empty;
-            }
-        }
-        catch (Exception ex)
-        {
-            parseError = true;
-            AppLog.Warn($"[Translate] JSON 解析失败：{ex.Message}");
-        }
-        return string.Empty;
-    }
-
-    private static bool IsLocalhostUrl(string url) =>
-        Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
-        (uri.IsLoopback || string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase));
-
-    private static string Truncate(string s, int maxLen) =>
-        s.Length <= maxLen ? s : s[..maxLen] + "...";
-
     public void Dispose()
     {
         if (_disposed)
             return;
         _disposed = true;
-        if (_ownsHttpClient)
-            _httpClient.Dispose();
+        _httpClient.Dispose();
     }
-
-    private sealed class ChatCompletionRequest
-    {
-        [JsonPropertyName("model")]
-        public string Model { get; set; } = string.Empty;
-
-        [JsonPropertyName("temperature")]
-        public double Temperature { get; set; }
-
-        [JsonPropertyName("max_tokens")]
-        public int? MaxTokens { get; set; }
-
-        [JsonPropertyName("stream")]
-        public bool? Stream { get; set; }
-
-        [JsonPropertyName("keep_alive")]
-        public string? KeepAlive { get; set; }
-
-        [JsonPropertyName("messages")]
-        public ChatMessage[] Messages { get; set; } = Array.Empty<ChatMessage>();
-    }
-
-    private sealed record ChatMessage(
-        [property: JsonPropertyName("role")] string Role,
-        [property: JsonPropertyName("content")] string Content);
 }

@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -106,16 +105,7 @@ public sealed class TimeShiftCache
     public static string BuildKey(Uri uri, IReadOnlyDictionary<string, string>? headers)
     {
         // Uri.AbsoluteUri 会规范化 scheme/host 大小写，但不会排序、删除或重新编码查询串。
-        var normalized = uri.AbsoluteUri;
-        var auth = new StringBuilder();
-        foreach (var name in new[] { "User-Agent", "Referer", "Authorization" })
-        {
-            if (headers is not null && headers.TryGetValue(name, out var value) && !string.IsNullOrEmpty(value))
-                auth.Append(name).Append('=').Append(value).Append('\n');
-        }
-        var bytes = Encoding.UTF8.GetBytes("v4\n" + normalized + "\n" + auth);
-        var hash = SHA256.HashData(bytes);
-        return Convert.ToHexString(hash);
+        return Channel.BuildLineKey(uri.AbsoluteUri, headers);
     }
 
     public TimeShiftProbeResult? TryGet(string key, DateTimeOffset? now = null)
@@ -223,19 +213,7 @@ public sealed class TimeShiftCache
             var directory = Path.GetDirectoryName(_file);
             if (!string.IsNullOrEmpty(directory))
                 Directory.CreateDirectory(directory);
-            var tmp = _file + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            try
-            {
-                using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536))
-                    JsonSerializer.Serialize(stream, payload, JsonOptions);
-                File.Move(tmp, _file, overwrite: true);
-            }
-            catch
-            {
-                if (File.Exists(tmp))
-                    File.Delete(tmp);
-                throw;
-            }
+            CacheStore.TryWriteAtomic(_file, stream => JsonSerializer.Serialize(stream, payload, JsonOptions));
         }
         catch (Exception ex)
         {

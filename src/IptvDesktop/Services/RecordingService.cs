@@ -123,7 +123,8 @@ public sealed class RecordingService : IDisposable
         int networkCachingMs = PlayerService.DefaultNetworkCachingMs,
         ScheduledPostAction postAction = ScheduledPostAction.None,
         string? scheduledTaskId = null,
-        int? plannedDurationMinutes = null)
+        int? plannedDurationMinutes = null,
+        DateTimeOffset? plannedEndUtc = null)
     {
         ArgumentNullException.ThrowIfNull(channel);
         if (_disposed)
@@ -146,6 +147,7 @@ public sealed class RecordingService : IDisposable
                     finalPath, DateTime.Now, postAction, scheduledTaskId);
                 _session = RecordingSessionStore.Load(_sessionDir)!;
                 _session.PlannedDurationMinutes = plannedDurationMinutes;
+                _session.PlannedEndUtc = plannedEndUtc;
                 RecordingSessionStore.TrySave(_sessionDir, _session);
             }
             else if (!string.Equals(_session.ChannelKey, RecordingSessionState.ComputeChannelKey(channel), StringComparison.Ordinal))
@@ -156,7 +158,11 @@ public sealed class RecordingService : IDisposable
             _sessionLock?.Dispose();
             _sessionLock = RecordingSessionStore.TryAcquireLock(_sessionDir);
             if (_sessionLock is null)
+            {
+                _session = null;
+                _sessionDir = null;
                 throw new IOException("另一个播放器实例正在录像同一会话，无法获取独占锁");
+            }
 
             return StartSegmentLocked(channel, networkCachingMs);
         }
@@ -180,6 +186,8 @@ public sealed class RecordingService : IDisposable
             ?? throw new InvalidDataException("录像会话账本损坏");
         if (state.SchemaVersion != 2)
             throw new InvalidDataException("旧版本会话账本不支持续录");
+        if (state.PlannedEndUtc <= DateTimeOffset.UtcNow)
+            throw new InvalidOperationException("预约时段已结束，请保存已有片段");
 
         lock (_gate)
         {
@@ -195,7 +203,11 @@ public sealed class RecordingService : IDisposable
             _sessionLock?.Dispose();
             _sessionLock = RecordingSessionStore.TryAcquireLock(sessionDir);
             if (_sessionLock is null)
+            {
+                _session = null;
+                _sessionDir = null;
                 throw new IOException("录像会话正被其它进程使用，无法续录");
+            }
 
             state.Status = RecordingSessionStatus.Recording;
             state.UpdatedAtLocal = DateTime.Now;
@@ -207,6 +219,22 @@ public sealed class RecordingService : IDisposable
 
     private string StartSegmentLocked(Channel channel, int networkCachingMs)
     {
+        try
+        {
+            return OpenSegmentLocked(channel, networkCachingMs);
+        }
+        catch
+        {
+            // 启动中途失败时，保留磁盘上的可恢复分段，释放本次会话，避免阻塞相邻的其他频道。
+            CleanupLocked();
+            _session = null;
+            _sessionDir = null;
+            throw;
+        }
+    }
+
+    private string OpenSegmentLocked(Channel channel, int networkCachingMs)
+    {
         var sessionDir = _sessionDir!;
         var state = _session!;
         var index = state.Segments.Count + 1;
@@ -215,11 +243,8 @@ public sealed class RecordingService : IDisposable
         var segmentPath = Path.Combine(sessionDir, segmentName);
 
         EnsureLibVlc();
-        var media = new Media(_libVlc!, channel.Url, FromType.FromLocation);
-        if (channel.Headers.TryGetValue("User-Agent", out var userAgent) && !string.IsNullOrWhiteSpace(userAgent))
-            media.AddOption($":http-user-agent={userAgent}");
-        if (channel.Headers.TryGetValue("Referer", out var referer) && !string.IsNullOrWhiteSpace(referer))
-            media.AddOption($":http-referer={referer}");
+        var media = _media = new Media(_libVlc!, channel.Url, FromType.FromLocation);
+        PlayerService.AddHttpOptions(media, channel);
 
         var clampedCache = Math.Clamp(networkCachingMs, PlayerService.MinNetworkCachingMs, PlayerService.MaxNetworkCachingMs);
         var normalizedDst = Path.GetFullPath(segmentPath).Replace('\\', '/').Replace("'", "\\'");
@@ -231,7 +256,7 @@ public sealed class RecordingService : IDisposable
         media.AddOption($":sout=#standard{{access=file,mux=ts,dst='{normalizedDst}'}}");
         media.AddOption(":sout-keep");
 
-        var player = new MediaPlayer(_libVlc!);
+        var player = _player = new MediaPlayer(_libVlc!);
         player.Playing += OnRecorderPlaying;
         player.EncounteredError += OnRecorderError;
         player.EndReached += OnRecorderEndReached;
@@ -247,8 +272,6 @@ public sealed class RecordingService : IDisposable
         _playingOffset = null;
         _subtitlesSinceFlush = 0;
         _lastSrtFlushTick = Environment.TickCount64;
-        _media = media;
-        _player = player;
         _channelName = channel.Name;
         _outputPath = segmentPath;
         _segmentPath = segmentPath;
@@ -359,7 +382,7 @@ public sealed class RecordingService : IDisposable
 
     public RecordingResult? Stop() => Stop(stoppedByError: false, errorMessage: null);
 
-    private RecordingResult? Stop(bool stoppedByError, string? errorMessage)
+    private RecordingResult? Stop(bool stoppedByError, string? errorMessage, object? expectedPlayer = null)
     {
         MediaPlayer? player;
         Media? media;
@@ -368,11 +391,12 @@ public sealed class RecordingService : IDisposable
         TimeSpan duration;
         RecordingSessionState? session;
         string? sessionDir;
+        IDisposable? sessionLock;
         List<(TimeSpan Start, TimeSpan End, string Text)> subsSnapshot;
 
         lock (_gate)
         {
-            if (!_isRecording)
+            if (!_isRecording || expectedPlayer is not null && !ReferenceEquals(expectedPlayer, _player))
                 return null;
 
             _isRecording = false;
@@ -384,6 +408,12 @@ public sealed class RecordingService : IDisposable
             media = _media;
             session = _session;
             sessionDir = _sessionDir;
+            sessionLock = _sessionLock;
+            _session = null;
+            _sessionDir = null;
+            _sessionLock = null;
+            _segmentPath = null;
+            _segmentSrtPath = null;
             subsSnapshot = new List<(TimeSpan, TimeSpan, string)>(_subtitles);
             _subtitles.Clear();
             _player = null;
@@ -405,7 +435,8 @@ public sealed class RecordingService : IDisposable
         try { media?.Dispose(); } catch { }
 
         // 等待 VLC 释放当前段文件句柄（不固定 sleep；最多 2 秒）
-        var segmentPath = _segmentPath;
+        using var closingSession = sessionLock;
+        var segmentPath = outputPath;
         if (!string.IsNullOrEmpty(segmentPath) && File.Exists(segmentPath))
             WaitForFileRelease(segmentPath);
 
@@ -424,17 +455,8 @@ public sealed class RecordingService : IDisposable
                 channelName ?? string.Empty, targetPath, finalSrtPath,
                 realDuration, bytes, stoppedByError, errorMessage);
 
-            _sessionLock?.Dispose();
-            _sessionLock = null;
+            closingSession?.Dispose();
             RecordingSessionStore.DeleteSession(sessionDir);
-            lock (_gate)
-            {
-                _session = null;
-                _sessionDir = null;
-                _segmentPath = null;
-                _segmentSrtPath = null;
-            }
-
             AppLog.Info($"[Record] 录像结束：{result.ChannelName} 时长={result.Duration:hh\\:mm\\:ss} 大小={result.FileBytes} 字节 -> {result.VideoFilePath}");
             return result;
         }
@@ -466,34 +488,36 @@ public sealed class RecordingService : IDisposable
         AppLog.Warn($"[Record] 段文件 2 秒内仍被占用，合并可能失败：{Path.GetFileName(path)}");
     }
 
-    private void SealCurrentSegment(
+    private static void SealCurrentSegment(
         string sessionDir,
         RecordingSessionState state,
         TimeSpan duration,
         List<(TimeSpan Start, TimeSpan End, string Text)> subs)
     {
         var segment = state.Segments.LastOrDefault();
-        if (segment is null || string.IsNullOrEmpty(_segmentPath))
+        if (segment is null)
             return;
+        var segmentPath = Path.Combine(sessionDir, segment.File);
+        var segmentSrtPath = segment.SrtPath(sessionDir);
 
         // _playingOffset 已在 Stop 的锁内清空；Playing 事件和心跳已写入账本，不能在此覆盖为 0
         segment.WallDurationMs = (long)duration.TotalMilliseconds;
         // 无条件用磁盘真实长度刷新：心跳快照是 5 秒前的旧值，不能用于截断
-        if (File.Exists(_segmentPath))
-            segment.Bytes = new FileInfo(_segmentPath).Length;
+        if (File.Exists(segmentPath))
+            segment.Bytes = new FileInfo(segmentPath).Length;
 
-        if (subs.Count > 0 && !string.IsNullOrEmpty(_segmentSrtPath))
-            TryWriteSrt(_segmentSrtPath, subs);
+        if (subs.Count > 0 && !string.IsNullOrEmpty(segmentSrtPath))
+            TryWriteSrt(segmentSrtPath, subs);
 
-        TsSegmentMerger.TruncatePhysical(_segmentPath);
-        if (File.Exists(_segmentPath))
-            segment.Bytes = new FileInfo(_segmentPath).Length;
+        TsSegmentMerger.TruncatePhysical(segmentPath);
+        if (File.Exists(segmentPath))
+            segment.Bytes = new FileInfo(segmentPath).Length;
 
-        TrimLeadingAudioOnlyPrefix(_segmentPath);
-        if (File.Exists(_segmentPath))
-            segment.Bytes = new FileInfo(_segmentPath).Length;
+        TrimLeadingAudioOnlyPrefix(segmentPath);
+        if (File.Exists(segmentPath))
+            segment.Bytes = new FileInfo(segmentPath).Length;
 
-        var range = TsPtsProbe.ReadRange(_segmentPath);
+        var range = TsPtsProbe.ReadRange(segmentPath);
         var (videoMs, source) = TsPtsProbe.ComputeVideoDurationMs(
             range?.Start, range?.End, segment.WallDurationMs, segment.PlayingOffsetMs);
         segment.VideoDurationMs = videoMs;
@@ -724,7 +748,7 @@ public sealed class RecordingService : IDisposable
     {
         lock (_gate)
         {
-            if (!_isRecording || _playingOffset is not null)
+            if (!_isRecording || !ReferenceEquals(sender, _player) || _playingOffset is not null)
                 return;
             _playingOffset = _clock.Elapsed;
             // Playing 事件即时落盘，不等 5 秒心跳（墙钟与真实视频时长漂移的来源）
@@ -744,7 +768,7 @@ public sealed class RecordingService : IDisposable
     {
         _ = Task.Run(() =>
         {
-            var result = Stop(stoppedByError: true, errorMessage: "录像流连接出错，已保存已录制内容");
+            var result = Stop(stoppedByError: true, errorMessage: "录像流连接出错，已保存已录制内容", expectedPlayer: sender);
             if (result is not null)
                 RecordingEnded?.Invoke(result);
         });
@@ -754,7 +778,7 @@ public sealed class RecordingService : IDisposable
     {
         _ = Task.Run(() =>
         {
-            var result = Stop(stoppedByError: true, errorMessage: "直播流已中断，已自动保存已录制内容");
+            var result = Stop(stoppedByError: true, errorMessage: "直播流已中断，已自动保存已录制内容", expectedPlayer: sender);
             if (result is not null)
                 RecordingEnded?.Invoke(result);
         });
@@ -788,6 +812,7 @@ public sealed class RecordingService : IDisposable
         };
         if (Directory.Exists(pluginDir))
             opts.Add($"--plugin-path={pluginDir}");
+        VlcTrustStore.AddOptions(opts);
 
         _libVlc = new LibVLC(opts.ToArray());
         _libVlc.Log += OnVlcLog;

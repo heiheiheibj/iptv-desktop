@@ -218,7 +218,7 @@ public sealed class ChannelGrid : DataGridView
     public void SelectChannel(Channel channel)
     {
         var index = _rows.FindIndex(c => ReferenceEquals(c, channel) ||
-            (c.Key.Equals(channel.Key, StringComparison.OrdinalIgnoreCase)));
+            (c.LineKey.Equals(channel.LineKey, StringComparison.OrdinalIgnoreCase)));
         if (index < 0 || index >= RowCount)
             return;
         CurrentCell = Rows[index].Cells[0];
@@ -473,6 +473,7 @@ public sealed class ChannelGrid : DataGridView
             CheckStatus.Online => ("在线", Theme.OnlineBg, Theme.OnlineText),
             CheckStatus.Timeout => ("超时", Theme.WarningBg, Theme.WarningText),
             CheckStatus.HttpError => ($"HTTP {result.HttpCode}", Theme.ErrorBg, Theme.ErrorText),
+            CheckStatus.InvalidContent => ("内容无效", Theme.ErrorBg, Theme.ErrorText),
             CheckStatus.NetworkError => ("网络错误", Theme.ErrorBg, Theme.ErrorText),
             CheckStatus.InvalidUrl => ("地址无效", Theme.ErrorBg, Theme.ErrorText),
             _ => ("未检测", Theme.NeutralBg, Theme.NeutralText)

@@ -4,7 +4,7 @@ namespace IptvDesktop.Services;
 public sealed record HistoryItem(string Key, string Title, DateTime WatchedAtUtc);
 
 /// <summary>
-/// 最近播放记录：按频道稳定键保存，最多 50 条，最近优先，重复观看只更新时间。
+/// 最近播放记录：按线路键保存，最多 50 条，最近优先，重复观看只更新时间。
 /// 写盘做 2 秒防抖合并，快速换台不再每次在调用线程同步落盘。
 /// </summary>
 public sealed class HistoryStore
@@ -72,6 +72,55 @@ public sealed class HistoryStore
             if (_items.Count > MaxEntries)
                 _items.RemoveRange(MaxEntries, _items.Count - MaxEntries);
             ScheduleSave();
+        }
+    }
+
+    /// <summary>把旧版 tvg-id/URL 历史迁移为线路键，旧 tvg-id 对应多条线路时保留到每条线路。</summary>
+    public int MigrateToCatalog(IEnumerable<IptvDesktop.Models.Channel> channels)
+    {
+        var catalog = channels.ToArray();
+        var exact = catalog.Select(c => c.LineKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var byLegacy = new Dictionary<string, List<IptvDesktop.Models.Channel>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var channel in catalog)
+        {
+            foreach (var key in channel.LegacyKeys.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                if (!byLegacy.TryGetValue(key, out var list))
+                    byLegacy[key] = list = new List<IptvDesktop.Models.Channel>();
+                list.Add(channel);
+            }
+        }
+
+        lock (_lock)
+        {
+            var migrated = 0;
+            var output = new List<HistoryItem>(_items.Count);
+            foreach (var item in _items)
+            {
+                if (exact.Contains(item.Key) || !byLegacy.TryGetValue(item.Key, out var matches))
+                {
+                    output.Add(item);
+                    continue;
+                }
+
+                foreach (var channel in matches)
+                {
+                    output.Add(item with { Key = channel.LineKey });
+                    migrated++;
+                }
+            }
+
+            var deduped = output
+                .GroupBy(i => i.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(g => g.OrderByDescending(i => i.WatchedAtUtc).First())
+                .OrderByDescending(i => i.WatchedAtUtc)
+                .Take(MaxEntries)
+                .ToList();
+            if (migrated == 0 || _items.SequenceEqual(deduped))
+                return 0;
+            _items = deduped;
+            ScheduleSave();
+            return migrated;
         }
     }
 

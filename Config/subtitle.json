@@ -1,5 +1,5 @@
 {
-  "SchemaVersion": 2,
+  "SchemaVersion": 3,
   "Audio": {
     "SampleRate": 48000,
     "Channels": 2,
@@ -31,6 +31,7 @@
     "StreamingIntervalMs": 1000
   },
   "Translation": {
+    "Protocol": "ollama",
     "Endpoint": "http://127.0.0.1:11434",
     "ApiKey": "",
     "Model": "hy-mt3:latest",

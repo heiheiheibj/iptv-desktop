@@ -12,7 +12,7 @@ public enum AppStatusSeverity
 }
 
 /// <summary>
-/// 托管片源目录加载、离线降级重试与后台台标批量缓存的生命周期与取消代数控制。
+/// 片源加载和导入互斥，避免旧任务覆盖新目录。台标缓存独立运行。
 /// </summary>
 public sealed class CatalogController
 {
@@ -22,7 +22,6 @@ public sealed class CatalogController
 
     private CancellationTokenSource? _loadCts;
     private CancellationTokenSource? _logoCts;
-    private int _loadGeneration;
     private bool _logoCaching;
     private bool _autoRetriedNoCatalog;
     private Task? _activeLoadTask;
@@ -50,28 +49,33 @@ public sealed class CatalogController
             _autoRetriedNoCatalog = false;
     }
 
-    public async Task<int> ImportCustomM3uAsync(string sourcePathOrUrl, Action<Catalog> onMerged)
+    public Task<int> ImportCustomM3uAsync(string sourcePathOrUrl, Action<Catalog> onMerged)
     {
-        var baseCatalog = CurrentCatalog ?? new Catalog();
-        var (channels, added, epgUrl) = await _catalogService.MergeCustomM3uAsync(baseCatalog, sourcePathOrUrl);
-        if (added <= 0)
-            return 0;
+        if (IsLoading)
+            throw new InvalidOperationException("正在处理片源，请等待完成后再导入。");
+        var task = ImportCoreAsync(sourcePathOrUrl, onMerged);
+        _activeLoadTask = task;
+        return task;
+    }
 
-        var updated = new Catalog
+    private async Task<int> ImportCoreAsync(string source, Action<Catalog> onMerged)
+    {
+        IsLoading = true;
+        using var cts = _loadCts = new CancellationTokenSource();
+        try
         {
-            Channels = channels,
-            EpgUrl = string.IsNullOrWhiteSpace(baseCatalog.EpgUrl) ? epgUrl : baseCatalog.EpgUrl,
-            Summary = baseCatalog.Summary,
-            FromCache = false,
-            LoadedAt = DateTimeOffset.UtcNow,
-            AddedSincePrevious = added
-        };
-        CurrentCatalog = updated;
-        DegradedNoCatalog = updated.Channels.Count == 0;
-        _catalogService.RecordChange(added, 0, updated.Channels.Count);
-        CacheStore.WriteJson("catalog.json", updated);
-        onMerged(updated);
-        return added;
+            var updated = await _catalogService.ImportAndSaveAsync(CurrentCatalog ?? new Catalog(), source, cts.Token);
+            if (updated is null || _isDisposed())
+                return 0;
+            SetInitialCatalog(updated);
+            onMerged(updated);
+            return updated.AddedSincePrevious;
+        }
+        finally
+        {
+            _loadCts = null;
+            IsLoading = false;
+        }
     }
 
     public Task<Catalog?> LoadCachedAsync() => _catalogService.LoadCachedAsync();
@@ -86,6 +90,11 @@ public sealed class CatalogController
         Action<Catalog> onCatalogLoaded,
         Action<Catalog> onDegradedEmpty)
     {
+        if (IsLoading)
+        {
+            _setStatus("正在处理片源，请等待完成后再更新。", AppStatusSeverity.Warning, false);
+            return Task.CompletedTask;
+        }
         var task = LoadCoreAsync(forceRefresh, setRefreshEnabled, onCatalogLoaded, onDegradedEmpty);
         _activeLoadTask = task;
         return task;
@@ -97,29 +106,22 @@ public sealed class CatalogController
         Action<Catalog> onCatalogLoaded,
         Action<Catalog> onDegradedEmpty)
     {
-        var previous = _loadCts;
-        var loadCts = _loadCts = new CancellationTokenSource();
-        previous?.Cancel();
-
-        var generation = ++_loadGeneration;
-        setRefreshEnabled(false);
+        using var loadCts = _loadCts = new CancellationTokenSource();
         IsLoading = true;
 
         try
         {
+            setRefreshEnabled(false);
             var catalog = await _catalogService.LoadAsync(
                 CatalogService.DefaultSourceUrl,
                 new Progress<string>(msg => _setStatus(msg, AppStatusSeverity.Normal, false)),
                 loadCts.Token,
                 preferBundled: !forceRefresh);
 
-            if (generation != _loadGeneration || _isDisposed())
+            if (loadCts.IsCancellationRequested || _isDisposed())
                 return;
 
-            CurrentCatalog = catalog;
-            DegradedNoCatalog = catalog.Channels.Count == 0;
-            if (!DegradedNoCatalog)
-                _autoRetriedNoCatalog = false;
+            SetInitialCatalog(catalog);
 
             onCatalogLoaded(catalog);
             if (DegradedNoCatalog && catalog.DegradedReason is { Length: > 0 })
@@ -129,13 +131,13 @@ public sealed class CatalogController
         }
         catch (OperationCanceledException)
         {
-            if (generation == _loadGeneration && !_isDisposed())
+            if (!_isDisposed())
                 _setStatus("加载已取消", AppStatusSeverity.Normal, false);
         }
         catch (Exception ex)
         {
             AppLog.Error($"片源加载失败（forceRefresh={forceRefresh}）", ex);
-            if (generation != _loadGeneration || _isDisposed())
+            if (_isDisposed())
                 return;
             DegradedNoCatalog = CurrentCatalog is not { Channels.Count: > 0 };
             _setStatus($"片源加载失败：{ex.Message}", AppStatusSeverity.Normal, false);
@@ -144,11 +146,10 @@ public sealed class CatalogController
         }
         finally
         {
-            if (generation == _loadGeneration && !_isDisposed())
-            {
-                IsLoading = false;
+            _loadCts = null;
+            IsLoading = false;
+            if (!_isDisposed())
                 setRefreshEnabled(true);
-            }
         }
     }
 

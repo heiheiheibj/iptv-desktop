@@ -1,5 +1,4 @@
 using System.Net;
-using System.Text;
 using IptvDesktop.Services;
 
 namespace IptvDesktop.Tests;
@@ -22,42 +21,52 @@ public sealed class EpgServiceTests
               </programme>
             </tv>
             """;
-        using var listener = new HttpListener();
-        var port = FreePort();
-        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
-        listener.Start();
-        _ = Task.Run(async () =>
-        {
-            for (var i = 0; i < 3; i++)
-            {
-                try
-                {
-                    var ctx = await listener.GetContextAsync();
-                    var bytes = Encoding.UTF8.GetBytes(xml);
-                    ctx.Response.ContentType = "application/xml; charset=utf-8";
-                    ctx.Response.ContentLength64 = bytes.Length;
-                    await ctx.Response.OutputStream.WriteAsync(bytes);
-                    ctx.Response.Close();
-                }
-                catch { break; }
-            }
-        });
-
-        using var http = new HttpClient();
+        using var http = new HttpClient(new XmlHandler(Task.FromResult(xml)));
         var service = new EpgService(http, () => true);
+        var (current, next) = await service.GetNowNextAsync("https://example.test/epg.xml", "cctv1");
+        Assert.NotNull(current);
+        Assert.Equal("当前节目", current.Title);
+        Assert.NotNull(next);
+        Assert.Equal("下一节目", next.Title);
+    }
+
+    [Fact]
+    public async Task GetNowNextAsync_DoesNotShowEndedProgramAsNext()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var xml = $"""
+            <tv><programme channel="a" start="{now.AddHours(-2):yyyyMMddHHmmss} +0000"
+                stop="{now.AddHours(-1):yyyyMMddHHmmss} +0000"><title>已结束</title></programme></tv>
+            """;
+        using var http = new HttpClient(new XmlHandler(Task.FromResult(xml)));
+        var service = new EpgService(http, () => true);
+        var (current, next) = await service.GetNowNextAsync("https://example.test/epg.xml", "a");
+        Assert.Null(current);
+        Assert.Null(next);
+    }
+
+    [Fact]
+    public async Task GetProgramsAsync_CancellingOneViewerKeepsSharedDownloadForOthers()
+    {
+        var xml = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new XmlHandler(xml.Task);
+        using var http = new HttpClient(handler);
+        using var cts = new CancellationTokenSource();
+        var service = new EpgService(http, () => true);
+        const string url = "https://example.test/epg.xml";
+        var first = service.GetProgramsAsync(url, "a", cts.Token);
+        var second = service.GetProgramsAsync(url, "b");
+        cts.Cancel();
         try
         {
-            var (current, next) = await service.GetNowNextAsync($"http://127.0.0.1:{port}/epg.xml", "cctv1");
-            Assert.NotNull(current);
-            Assert.Equal("当前节目", current.Title);
-            Assert.NotNull(next);
-            Assert.Equal("下一节目", next.Title);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first.WaitAsync(TimeSpan.FromSeconds(2)));
         }
         finally
         {
-            listener.Stop();
-            listener.Close();
+            xml.SetResult("""<tv><programme channel="b" start="20261201100000 +0800"><title>新闻</title></programme></tv>""");
         }
+        Assert.Equal("新闻", Assert.Single(await second).Title);
+        Assert.Equal(1, handler.Calls);
     }
 
     [Fact]
@@ -70,12 +79,14 @@ public sealed class EpgServiceTests
         Assert.Null(next);
     }
 
-    private static int FreePort()
+    private sealed class XmlHandler(Task<string> xml) : HttpMessageHandler
     {
-        var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        listener.Stop();
-        return port;
+        public int Calls { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Calls++;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(await xml.WaitAsync(token)) };
+        }
     }
 }

@@ -32,6 +32,7 @@ public sealed class RecordingSessionState
 
     /// <summary>定时任务计划总时长（分钟）；续录时据此扣除已录时长重建剩余定时停录。</summary>
     public int? PlannedDurationMinutes { get; set; }
+    public DateTimeOffset? PlannedEndUtc { get; set; }
 
     /// <summary>可执行动作：仅"续录且用户显式勾选"时保持非 None，其余决策分支一律清零。</summary>
     public ScheduledPostAction PostAction { get; set; }
@@ -46,8 +47,13 @@ public sealed class RecordingSessionState
         => PostAction = preservePostAction ? OriginalPostAction : ScheduledPostAction.None;
 
     /// <summary>续录时应恢复的剩余定时时长；无计划时长或已录满时返回 null。</summary>
-    public TimeSpan? GetRemainingPlannedDuration()
+    public TimeSpan? GetRemainingPlannedDuration(DateTimeOffset? now = null)
     {
+        if (PlannedEndUtc is { } end)
+        {
+            var left = end - (now ?? DateTimeOffset.UtcNow);
+            return left > TimeSpan.Zero ? left : null;
+        }
         if (PlannedDurationMinutes is not > 0)
             return null;
         var recordedMs = Segments.Sum(s => Math.Max(0L, s.VideoDurationMs));

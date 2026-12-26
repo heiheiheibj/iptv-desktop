@@ -20,6 +20,7 @@ public enum VectorIconKind
     Palette,
     Star,
     Export,
+    Subtitles,
     Gauge
 }
 
@@ -296,6 +297,15 @@ public static class AppAssets
                 g.DrawLine(pen, x + w * 0.38f, y + h * 0.14f, x + w * 0.50f, y + h * 0.26f);
                 g.DrawLine(pen, x + w * 0.62f, y + h * 0.14f, x + w * 0.50f, y + h * 0.26f);
                 g.DrawLine(pen, x + w * 0.34f, y + h * 0.88f, x + w * 0.66f, y + h * 0.88f);
+                break;
+            }
+            case VectorIconKind.Subtitles:
+            {
+                var frame = Rectangle.Round(new RectangleF(x + w * .06f, y + h * .16f, w * .88f, h * .68f));
+                using var path = Theme.RoundedRect(frame, 2);
+                g.DrawPath(pen, path);
+                g.DrawLine(pen, x + w * .25f, y + h * .45f, x + w * .53f, y + h * .45f);
+                g.DrawLine(pen, x + w * .25f, y + h * .64f, x + w * .75f, y + h * .64f);
                 break;
             }
             case VectorIconKind.Gauge:

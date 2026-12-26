@@ -56,7 +56,8 @@ public sealed class TranslationWorker : IDisposable
             return;
 
         _workerCts = new CancellationTokenSource();
-        _workerTask = Task.Run(() => RunLoopAsync(_workerCts.Token));
+        var token = _workerCts.Token;
+        _workerTask = Task.Run(() => RunLoopAsync(token));
     }
 
     public void SetPaused(bool paused) => _paused = paused;
